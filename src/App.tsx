@@ -6,9 +6,13 @@ import { BrandLogo } from './components/BrandLogo';
 import { EndCard } from './components/EndCard';
 import { ExportModal } from './components/ExportModal';
 import { LockScreenOverlay } from './components/LockScreenOverlay';
-import { ARTWORKS } from './data/artworks';
+import { ARTWORKS, type Artwork } from './data/artworks';
 import { useWallpaperCanvas } from './hooks/useWallpaperCanvas';
+import { createArtworkDeck, type DeckController } from './utils/artworkDeck';
 import { exportWallpaperDataUrl } from './utils/canvasMath';
+
+const ARTWORK_IDS = ARTWORKS.map((art) => art.id);
+const ARTWORK_BY_ID = new Map<string, Artwork>(ARTWORKS.map((art) => [art.id, art]));
 
 interface ImageLoadState {
   id: string;
@@ -19,7 +23,19 @@ interface ImageLoadState {
 }
 
 export default function App() {
-  const [currentIndex, setCurrentIndex] = useState(0);
+  const deckRef = useRef<DeckController | null>(null);
+  const [historyState, setHistoryState] = useState<{
+    history: string[];
+    position: number;
+  }>(() => {
+    const deck = createArtworkDeck(ARTWORK_IDS);
+    deckRef.current = deck;
+    const firstId = deck.draw();
+    return {
+      history: firstId ? [firstId] : [],
+      position: 0,
+    };
+  });
   const [showTime, setShowTime] = useState(true);
   const [showMaxHint, setShowMaxHint] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -72,17 +88,18 @@ export default function App() {
     }
   }, []);
 
+  const activeId = historyState.history[historyState.position] ?? null;
+  const activeArtwork = activeId ? ARTWORK_BY_ID.get(activeId) ?? null : null;
+  const isEndCard = false;
+  const activeThemeColor = activeArtwork ? activeArtwork.themeColor : '#18181A';
+
   const [imageState, setImageState] = useState<ImageLoadState>({
-    id: ARTWORKS[0].id,
+    id: activeId ?? '',
     loaded: false,
     error: false,
     naturalWidth: 0,
     naturalHeight: 0,
   });
-
-  const isEndCard = currentIndex === ARTWORKS.length;
-  const activeArtwork = isEndCard ? null : ARTWORKS[currentIndex];
-  const activeThemeColor = activeArtwork ? activeArtwork.themeColor : '#18181A';
 
   const currentImgReady =
     activeArtwork !== null &&
@@ -179,32 +196,52 @@ export default function App() {
     document.body.style.backgroundColor = activeThemeColor;
   }, [activeThemeColor]);
 
-  // Silent background preloading of previous & next artworks (CORS-matched)
+  // Silent background preloading of queue's first 2 cards and previous history card.
+  // Preloading never mutates the queue or marks cards as viewed.
   useEffect(() => {
-    if (isEndCard) return;
-    const indices = [currentIndex - 1, currentIndex + 1];
-    indices.forEach((idx) => {
-      if (idx < 0 || idx >= ARTWORKS.length) return;
-      const art = ARTWORKS[idx];
-      if (preloadedUrlsRef.current.has(art.imageUrl)) return;
+    const upcomingIds = deckRef.current ? deckRef.current.peekQueue(2) : [];
+    const prevId =
+      historyState.position > 0 ? historyState.history[historyState.position - 1] : null;
+    const targetIds = prevId ? [prevId, ...upcomingIds] : upcomingIds;
+
+    targetIds.forEach((id) => {
+      const art = ARTWORK_BY_ID.get(id);
+      if (!art || preloadedUrlsRef.current.has(art.imageUrl)) return;
       preloadedUrlsRef.current.add(art.imageUrl);
       const preload = new Image();
       preload.crossOrigin = 'anonymous';
       preload.referrerPolicy = 'no-referrer';
       preload.src = art.imageUrl;
     });
-  }, [currentIndex, isEndCard]);
+  }, [historyState]);
+
+  const historyRef = useRef(historyState);
+  historyRef.current = historyState;
 
   const goPrev = useCallback(() => {
-    setCurrentIndex((prev) => Math.max(0, prev - 1));
+    setHistoryState((prev) =>
+      prev.position > 0 ? { ...prev, position: prev.position - 1 } : prev,
+    );
   }, []);
 
   const goNext = useCallback(() => {
-    setCurrentIndex((prev) => Math.min(ARTWORKS.length, prev + 1));
+    const current = historyRef.current;
+    // If we stepped back in history, advance along existing history first.
+    if (current.position < current.history.length - 1) {
+      setHistoryState({ ...current, position: current.position + 1 });
+      return;
+    }
+    // Only draw a fresh card from queue when advancing past the tail of history.
+    const nextId = deckRef.current?.draw() ?? null;
+    if (!nextId) return;
+    setHistoryState({
+      history: [...current.history, nextId],
+      position: current.history.length,
+    });
   }, []);
 
   const goToFirst = useCallback(() => {
-    setCurrentIndex(0);
+    setHistoryState((prev) => ({ ...prev, position: 0 }));
   }, []);
 
   // Desktop keyboard navigation
@@ -296,10 +333,10 @@ export default function App() {
           <button
             type="button"
             onClick={goPrev}
-            disabled={currentIndex === 0}
+            disabled={historyState.position === 0}
             aria-label="上一幅作品"
             className={`glass-btn-subtle inline-flex h-8 w-8 items-center justify-center rounded-full transition-all duration-200 active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 sm:h-9 sm:w-9 ${
-              currentIndex === 0 ? 'pointer-events-none opacity-0' : 'opacity-100'
+              historyState.position === 0 ? 'pointer-events-none opacity-0' : 'opacity-100'
             }`}
           >
             <ChevronLeft className="h-4 w-4" strokeWidth={1.6} />
@@ -310,7 +347,7 @@ export default function App() {
         <div className="relative flex h-full min-h-0 flex-1 items-center justify-center py-1">
           <div
             ref={frameRef}
-            className={`studio-canvas relative aspect-[9/19.5] w-[min(100%,calc(min(74dvh,780px)*9/19.5))] max-h-full overflow-hidden rounded-[26px] shadow-[0_30px_90px_-24px_rgba(0,0,0,0.62)] ring-1 ring-white/14 transition-colors duration-700 ease-out sm:rounded-[30px] ${
+            className={`studio-canvas relative aspect-[9/19.5] w-[min(100%,calc(min(77dvh,800px)*9/19.5))] max-h-full overflow-hidden rounded-[26px] shadow-[0_30px_90px_-24px_rgba(0,0,0,0.62)] ring-1 ring-white/14 transition-colors duration-700 ease-out sm:rounded-[30px] ${
               isEndCard
                 ? ''
                 : isInteracting
@@ -415,65 +452,16 @@ export default function App() {
             type="button"
             onClick={goNext}
             disabled={isEndCard}
-            aria-label={currentIndex === ARTWORKS.length - 1 ? '前往展厅尾页' : '下一幅作品'}
-            className={`glass-btn-subtle inline-flex h-8 w-8 items-center justify-center rounded-full transition-all duration-200 active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 sm:h-9 sm:w-9 ${
-              isEndCard ? 'pointer-events-none opacity-0' : 'opacity-100'
-            }`}
+            aria-label="下一幅作品"
+            className="glass-btn-subtle inline-flex h-8 w-8 items-center justify-center rounded-full opacity-100 transition-all duration-200 active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 sm:h-9 sm:w-9"
           >
             <ChevronRight className="h-4 w-4" strokeWidth={1.6} />
           </button>
         </div>
       </main>
 
-      {/* Bottom Controls: Pagination + Primary Export Action */}
-      <footer className="relative z-20 flex shrink-0 flex-col items-center gap-3 px-5 pt-2 pb-5 sm:pb-7">
-        {/* Progress Dots (compact for 20 artworks + end card, numeric counter removed) */}
-        <div
-          className="flex max-w-full items-center gap-0.5 sm:gap-1"
-          role="tablist"
-          aria-label="展厅作品进度"
-        >
-          {ARTWORKS.map((art, idx) => {
-            const active = idx === currentIndex;
-            return (
-              <button
-                key={art.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                aria-label={`查看第 ${idx + 1} 幅：${art.title}`}
-                onClick={() => setCurrentIndex(idx)}
-                className="group inline-flex h-5 items-center justify-center px-[2.5px] focus-visible:outline-none sm:px-[3px]"
-              >
-                <span
-                  className={`block h-[4px] rounded-full transition-all duration-300 ${
-                    active
-                      ? 'w-3 bg-white/90'
-                      : 'w-[4px] bg-white/28 group-hover:bg-white/55'
-                  }`}
-                />
-              </button>
-            );
-          })}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={isEndCard}
-            aria-label="展厅尾页"
-            onClick={() => setCurrentIndex(ARTWORKS.length)}
-            className="group inline-flex h-5 items-center justify-center px-[2.5px] focus-visible:outline-none sm:px-[3px]"
-          >
-            <span
-              className={`block h-[4px] rounded-full transition-all duration-300 ${
-                isEndCard
-                  ? 'w-3 bg-white/90'
-                  : 'w-[4px] border border-white/38 bg-transparent group-hover:border-white/75'
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* Single Restrained Primary Capsule CTA */}
+      {/* Bottom Controls: Primary Export Action Only */}
+      <footer className="relative z-20 flex shrink-0 items-center justify-center px-5 pt-3 pb-6 sm:pb-8">
         <div className="flex h-[40px] items-center justify-center">
           {!isEndCard && (
             <button
