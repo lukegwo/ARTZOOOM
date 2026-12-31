@@ -1,0 +1,6 @@
+{
+  "name": "ARTZOOOM",
+  "description": "极简美术馆质感名画壁纸裁切工作室，支持双指缩放、橡皮筋阻尼回弹与 1179×2556 原图无损比例导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

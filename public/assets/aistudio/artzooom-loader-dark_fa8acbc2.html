@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ARTZOOOM Loader</title>
+<style>
+:root {
+  --cycle: 3.6s;          /* 一次循环 */
+  --stagger: .22s;        /* 三个 O 的先后间隔 */
+  --loader-width: min(56vw, 320px);
+  --bg: #121B30;
+  --navy: #6F8FBC;
+  --gold: #C29A55;
+  --green: #6A9A80;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: var(--bg);
+}
+
+.loader { width: var(--loader-width); height: auto; overflow: visible; }
+.loader circle { fill: none; }
+
+.o1 { stroke: var(--navy);  stroke-width: 4.5; --i: 0; }
+.o2 { stroke: var(--gold);  stroke-width: 6;   --i: 1; }
+.o3 { stroke: var(--green); stroke-width: 8;   --i: 2; }
+
+/* 底轨：让版面在任何一帧都是稳的 */
+.track { opacity: .14; }
+
+.draw {
+  opacity: 0;
+  stroke-linecap: round;
+  stroke-dasharray: 1 1;
+  animation: draw var(--cycle) calc(var(--i) * var(--stagger)) infinite;
+  animation-timing-function: cubic-bezier(.65, 0, .25, 1);
+}
+
+/* 一笔画出 → 停住 → 沿同一方向收走 */
+@keyframes draw {
+  0%   { stroke-dashoffset: 1; }
+  40%  { stroke-dashoffset: 0; }
+  52%  { stroke-dashoffset: 0; }
+  88%, 100% { stroke-dashoffset: -1; }
+
+  0%   { opacity: 0; }
+  5%   { opacity: 1; }
+  83%  { opacity: 1; }
+  88%, 100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .draw { animation: none; opacity: 1; stroke-dasharray: none; }
+}
+</style>
+</head>
+<body>
+
+<svg class="loader" viewBox="0 0 450 200" role="img" aria-label="加载中">
+  <g class="o1">
+    <circle class="track" cx="62" cy="100" r="40"/>
+    <circle class="draw" cx="62" cy="100" r="40" pathLength="1" transform="rotate(-90 62 100)"/>
+  </g>
+  <g class="o2">
+    <circle class="track" cx="185" cy="100" r="56"/>
+    <circle class="draw" cx="185" cy="100" r="56" pathLength="1" transform="rotate(-90 185 100)"/>
+  </g>
+  <g class="o3">
+    <circle class="track" cx="348" cy="100" r="78"/>
+    <circle class="draw" cx="348" cy="100" r="78" pathLength="1" transform="rotate(-90 348 100)"/>
+  </g>
+</svg>
+
+</body>
+</html>
