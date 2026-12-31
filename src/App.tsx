@@ -4,15 +4,43 @@ import { ArtistRequestModal } from './components/ArtistRequestModal';
 import { ArtzooomLoader } from './components/ArtzooomLoader';
 import { BrandLogo } from './components/BrandLogo';
 import { EndCard } from './components/EndCard';
+import { ExhibitionLabelCanvas } from './components/ExhibitionLabelCanvas';
 import { ExportModal } from './components/ExportModal';
 import { LockScreenOverlay } from './components/LockScreenOverlay';
 import { ARTWORKS, type Artwork } from './data/artworks';
 import { useWallpaperCanvas } from './hooks/useWallpaperCanvas';
 import { createArtworkDeck, type DeckController } from './utils/artworkDeck';
 import { exportWallpaperDataUrl } from './utils/canvasMath';
+import {
+  DEFAULT_SCRIM_PEAK_ALPHA,
+  ensureLabelFontsLoaded,
+  measureScrimAlpha,
+  renderExhibitionLabel,
+} from './utils/labelLayout';
 
 const ARTWORK_IDS = ARTWORKS.map((art) => art.id);
 const ARTWORK_BY_ID = new Map<string, Artwork>(ARTWORKS.map((art) => [art.id, art]));
+const SHOW_LABEL_STORAGE_KEY = 'artzooom_show_label_v1';
+
+function readStoredShowLabel(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SHOW_LABEL_STORAGE_KEY);
+    if (raw === null) return true;
+    if (raw === 'true' || raw === '1') return true;
+    if (raw === 'false' || raw === '0') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function writeStoredShowLabel(value: boolean): void {
+  try {
+    window.localStorage.setItem(SHOW_LABEL_STORAGE_KEY, String(value));
+  } catch {
+    // Gracefully ignore unavailable storage
+  }
+}
 
 interface ImageLoadState {
   id: string;
@@ -37,6 +65,8 @@ export default function App() {
     };
   });
   const [showTime, setShowTime] = useState(true);
+  const [showLabel, setShowLabel] = useState<boolean>(readStoredShowLabel);
+  const [scrimPeakAlpha, setScrimPeakAlpha] = useState<number>(DEFAULT_SCRIM_PEAK_ALPHA);
   const [showMaxHint, setShowMaxHint] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportState, setExportState] = useState<{
@@ -186,6 +216,35 @@ export default function App() {
     };
   }, [activeArtwork, clearLoaderTimers, reloadNonce]);
 
+  // Dynamically tune bottom gradient scrim alpha to the cropped region's actual brightness
+  useEffect(() => {
+    if (!currentImgReady || !imgRef.current || isInteracting || !showLabel) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (!imgRef.current) return;
+      const { metrics, state } = getCommittedExportState();
+      const nextAlpha = measureScrimAlpha(imgRef.current, metrics, state);
+      setScrimPeakAlpha(nextAlpha);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    activeArtwork?.id,
+    currentImgReady,
+    getCommittedExportState,
+    isInteracting,
+    showLabel,
+    transform.scale,
+    transform.x,
+    transform.y,
+  ]);
+
+  const toggleShowLabel = useCallback(() => {
+    setShowLabel((prev) => {
+      const next = !prev;
+      writeStoredShowLabel(next);
+      return next;
+    });
+  }, []);
+
   // Sync browser chrome theme-color smoothly with current painting
   useEffect(() => {
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -255,19 +314,44 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [exportState, goNext, goPrev, showArtistModal]);
 
-  const handleGenerateWallpaper = () => {
-    if (!activeArtwork || !imgRef.current || !currentImgReady) return;
+  const handleGenerateWallpaper = async () => {
+    if (!activeArtwork || !imgRef.current || !currentImgReady || isExporting) return;
     setIsExporting(true);
 
-    // Compute exact clamped crop even if a rubber-band spring-back is still settling
-    const { metrics, state } = getCommittedExportState();
-    const result = exportWallpaperDataUrl(imgRef.current, metrics, state);
+    try {
+      if (showLabel) {
+        await ensureLabelFontsLoaded(activeArtwork);
+      }
 
-    setIsExporting(false);
-    if (result.ok) {
-      setExportState({ dataUrl: result.dataUrl, errorMessage: null });
-    } else {
-      setExportState({ dataUrl: null, errorMessage: result.message });
+      const img = imgRef.current;
+      if (!img) {
+        setIsExporting(false);
+        return;
+      }
+
+      // Compute exact clamped crop even if a rubber-band spring-back is still settling
+      const { metrics, state } = getCommittedExportState();
+      const exportScrimAlpha = showLabel
+        ? measureScrimAlpha(img, metrics, state)
+        : DEFAULT_SCRIM_PEAK_ALPHA;
+
+      const result = exportWallpaperDataUrl(
+        img,
+        metrics,
+        state,
+        showLabel
+          ? (ctx, w, h) =>
+              renderExhibitionLabel(ctx, activeArtwork, w, h, exportScrimAlpha)
+          : undefined,
+      );
+
+      if (result.ok) {
+        setExportState({ dataUrl: result.dataUrl, errorMessage: null });
+      } else {
+        setExportState({ dataUrl: null, errorMessage: result.message });
+      }
+    } finally {
+      setIsExporting(false);
     }
   };
 
@@ -291,39 +375,65 @@ export default function App() {
       />
 
       {/* Minimal Top Bar */}
-      <header className="relative z-20 flex h-13 shrink-0 items-center justify-between px-4 sm:h-14 sm:px-7">
+      <header className="relative z-20 flex h-13 shrink-0 items-center justify-between gap-2 px-3.5 sm:h-14 sm:px-7">
         <button
           type="button"
           onClick={goToFirst}
           aria-label="回到第一幅作品"
           className="flex shrink-0 items-center transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70"
         >
-          <BrandLogo className="h-[17px] w-auto sm:h-[20px]" />
+          <BrandLogo className="h-[14px] w-auto sm:h-[19px]" />
         </button>
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={showTime}
-          onClick={() => setShowTime((prev) => !prev)}
-          className="glass-btn-subtle inline-flex min-h-[30px] items-center gap-2 rounded-full pl-2.5 pr-1.5 text-[11px] tracking-[0.04em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 whitespace-nowrap"
-        >
-          <span>预览时间</span>
-          <span
-            aria-hidden="true"
-            className={`relative inline-flex h-[16px] w-[28px] shrink-0 items-center rounded-full transition-colors duration-200 ${
-              showTime ? 'bg-white/88' : 'bg-white/22'
-            }`}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={showLabel}
+            onClick={toggleShowLabel}
+            className="glass-btn-subtle inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full pl-2 pr-1 text-[10px] tracking-[0.03em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 whitespace-nowrap sm:min-h-[30px] sm:gap-2 sm:pl-2.5 sm:pr-1.5 sm:text-[11px] sm:tracking-[0.04em]"
           >
+            <span>作品信息</span>
             <span
-              className={`inline-block h-[11px] w-[11px] transform rounded-full transition-transform duration-200 ease-out ${
-                showTime
-                  ? 'translate-x-[14.5px] bg-[#141416]'
-                  : 'translate-x-[2.5px] bg-white/92'
+              aria-hidden="true"
+              className={`relative inline-flex h-[15px] w-[26px] shrink-0 items-center rounded-full transition-colors duration-200 sm:h-[16px] sm:w-[28px] ${
+                showLabel ? 'bg-white/88' : 'bg-white/22'
               }`}
-            />
-          </span>
-        </button>
+            >
+              <span
+                className={`inline-block h-[10px] w-[10px] transform rounded-full transition-transform duration-200 ease-out sm:h-[11px] sm:w-[11px] ${
+                  showLabel
+                    ? 'translate-x-[13.5px] bg-[#141416] sm:translate-x-[14.5px]'
+                    : 'translate-x-[2.5px] bg-white/92'
+                }`}
+              />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={showTime}
+            onClick={() => setShowTime((prev) => !prev)}
+            className="glass-btn-subtle inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full pl-2 pr-1 text-[10px] tracking-[0.03em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 whitespace-nowrap sm:min-h-[30px] sm:gap-2 sm:pl-2.5 sm:pr-1.5 sm:text-[11px] sm:tracking-[0.04em]"
+          >
+            <span>预览时间</span>
+            <span
+              aria-hidden="true"
+              className={`relative inline-flex h-[15px] w-[26px] shrink-0 items-center rounded-full transition-colors duration-200 sm:h-[16px] sm:w-[28px] ${
+                showTime ? 'bg-white/88' : 'bg-white/22'
+              }`}
+            >
+              <span
+                className={`inline-block h-[10px] w-[10px] transform rounded-full transition-transform duration-200 ease-out sm:h-[11px] sm:w-[11px] ${
+                  showTime
+                    ? 'translate-x-[13.5px] bg-[#141416] sm:translate-x-[14.5px]'
+                    : 'translate-x-[2.5px] bg-white/92'
+                }`}
+              />
+            </span>
+          </button>
+        </div>
       </header>
 
       {/* Main Studio Canvas Stage */}
@@ -392,7 +502,7 @@ export default function App() {
                     ref={imgRef}
                     data-artwork-id={activeArtwork.id}
                     src={activeArtwork.imageUrl}
-                    alt={`${activeArtwork.title} — ${activeArtwork.artist}, ${activeArtwork.year}`}
+                    alt={`${activeArtwork.titleZh} — ${activeArtwork.artist}, ${activeArtwork.year}`}
                     crossOrigin="anonymous"
                     referrerPolicy="no-referrer"
                     draggable={false}
@@ -434,10 +544,17 @@ export default function App() {
                     }
                   />
 
-                  {/* Pure HTML Lockscreen & Artwork Info Overlay */}
-                  <LockScreenOverlay
+                  {/* WYSIWYG Exhibition Label Canvas Overlay (matches exported JPEG exactly) */}
+                  <ExhibitionLabelCanvas
                     artwork={activeArtwork}
+                    visible={showLabel && currentImgReady && !showLoader}
+                    scrimPeakAlpha={scrimPeakAlpha}
+                  />
+
+                  {/* Pure HTML Lockscreen Time Overlay (preview only, never exported) */}
+                  <LockScreenOverlay
                     showTime={showTime}
+                    showLabel={showLabel && currentImgReady && !showLoader}
                     showMaxHint={showMaxHint}
                   />
                 </>

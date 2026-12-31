@@ -25,7 +25,7 @@ export function ExportModal({
 
   const handleDownload = () => {
     if (!dataUrl) return;
-    const cleanTitle = artwork.title.replace(/[《》]/g, '').trim() || 'artzooom';
+    const cleanTitle = artwork.titleZh.replace(/[《》]/g, '').trim() || 'artzooom';
     const link = document.createElement('a');
     link.href = dataUrl;
     link.download = `ARTZOOOM-${cleanTitle}.jpg`;
@@ -52,7 +52,7 @@ export function ExportModal({
         onClick={(e) => e.stopPropagation()}
       >
         <p className="truncate text-[12px] tracking-[0.06em] text-white/65">
-          {artwork.title} · {artwork.artist}
+          {artwork.titleZh} · {artwork.artist}
         </p>
         <button
           type="button"
@@ -73,7 +73,7 @@ export function ExportModal({
           <div className="relative flex max-h-full items-center justify-center">
             <img
               src={dataUrl}
-              alt={`${artwork.title} 裁切壁纸预览`}
+              alt={`${artwork.titleZh} 裁切壁纸预览`}
               className="wallpaper-preview-img max-h-[64dvh] w-auto rounded-[18px] object-contain shadow-[0_24px_80px_-16px_rgba(0,0,0,0.85)] ring-1 ring-white/12"
             />
           </div>
@@ -81,7 +81,7 @@ export function ExportModal({
           <div className="flex max-w-[300px] flex-col items-center gap-4 text-center">
             <img
               src={artwork.imageUrl}
-              alt={artwork.title}
+              alt={artwork.titleZh}
               referrerPolicy="no-referrer"
               className="wallpaper-preview-img max-h-[42dvh] w-auto rounded-[14px] object-contain opacity-85 ring-1 ring-white/12"
             />

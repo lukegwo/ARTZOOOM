@@ -156,6 +156,7 @@ export function exportWallpaperDataUrl(
   img: HTMLImageElement,
   metrics: CanvasMetrics,
   state: TransformState,
+  drawOverlay?: (ctx: CanvasRenderingContext2D, width: number, height: number) => void,
 ): ExportResult | ExportFailure {
   if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) {
     return {
@@ -211,6 +212,9 @@ export function exportWallpaperDataUrl(
       TARGET_EXPORT_WIDTH,
       TARGET_EXPORT_HEIGHT,
     );
+    if (drawOverlay) {
+      drawOverlay(ctx, TARGET_EXPORT_WIDTH, TARGET_EXPORT_HEIGHT);
+    }
     const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
     return {
       ok: true,

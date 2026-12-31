@@ -1,39 +1,31 @@
-import type { Artwork } from '../data/artworks';
-
 interface LockScreenOverlayProps {
-  artwork: Artwork;
   showTime: boolean;
+  showLabel: boolean;
   showMaxHint: boolean;
 }
 
 export function LockScreenOverlay({
-  artwork,
   showTime,
+  showLabel,
   showMaxHint,
 }: LockScreenOverlayProps) {
   return (
     <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
-      {/* Measured top scrim ensures calm legibility across both dark and bright paintings */}
+      {/* Gentle top scrim visible only when the preview clock is shown */}
       <div
-        className="flex flex-col items-center px-5 pt-5 pb-12 text-center transition-opacity duration-300"
+        className={`flex flex-col items-center px-5 pt-11 pb-12 text-center transition-opacity duration-300 ${
+          showTime ? 'opacity-100' : 'opacity-0'
+        }`}
         style={{
           background:
-            'linear-gradient(to bottom, rgba(0,0,0,0.44) 0%, rgba(0,0,0,0.18) 58%, rgba(0,0,0,0) 100%)',
+            'linear-gradient(to bottom, rgba(0,0,0,0.40) 0%, rgba(0,0,0,0.16) 58%, rgba(0,0,0,0) 100%)',
         }}
       >
-        <p className="max-w-full truncate text-[11px] tracking-[0.06em] text-white/80 drop-shadow-[0_1px_4px_rgba(0,0,0,0.35)]">
-          <span>{artwork.title}</span>
-          <span className="mx-1.5 text-white/50">·</span>
-          <span>
-            {artwork.artist}, {artwork.year}
-          </span>
-        </p>
-
         {/* Minimal iOS-inspired lock screen time preview (pure HTML, never drawn to Canvas) */}
         <div
           aria-hidden={!showTime}
-          className={`mt-7 flex flex-col items-center transition-all duration-300 ease-out ${
-            showTime ? 'translate-y-0 opacity-100' : '-translate-y-2 opacity-0'
+          className={`flex flex-col items-center transition-transform duration-300 ease-out ${
+            showTime ? 'translate-y-0' : '-translate-y-2'
           }`}
         >
           <span className="text-[13px] font-medium tracking-[0.04em] text-white/88 drop-shadow-[0_1px_8px_rgba(0,0,0,0.32)]">
@@ -45,8 +37,12 @@ export function LockScreenOverlay({
         </div>
       </div>
 
-      {/* Restrained native-resolution hint anchored subtly at bottom edge of preview */}
-      <div className="flex justify-center pb-5">
+      {/* Restrained native-resolution hint positioned clear of the exhibition label */}
+      <div
+        className={`flex justify-center transition-all duration-200 ${
+          showLabel ? 'pb-[31%]' : 'pb-5'
+        }`}
+      >
         <div
           role="status"
           aria-live="polite"
