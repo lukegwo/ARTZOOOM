@@ -31,7 +31,7 @@ export function EndCard({ totalCount, onRestart, onOpenRequest }: EndCardProps) 
         <button
           type="button"
           onClick={onRestart}
-          className="glass-btn-primary inline-flex min-h-[38px] w-full max-w-[168px] items-center justify-center gap-1.5 rounded-full px-5 py-2 text-[12px] font-medium tracking-[0.06em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
+          className="hairline-capsule inline-flex min-h-[38px] w-full max-w-[168px] items-center justify-center gap-1.5 rounded-full px-5 py-2 text-[12px] font-normal tracking-[0.12em] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white whitespace-nowrap"
         >
           <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
           <span>回到第一件</span>

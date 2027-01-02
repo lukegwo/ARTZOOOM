@@ -1,16 +1,20 @@
-import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArtistRequestModal } from './components/ArtistRequestModal';
 import { ArtzooomLoader } from './components/ArtzooomLoader';
 import { BrandLogo } from './components/BrandLogo';
 import { EndCard } from './components/EndCard';
 import { ExhibitionLabelCanvas } from './components/ExhibitionLabelCanvas';
-import { ExportModal } from './components/ExportModal';
+import {
+  ExportModal,
+  type ExportCropSnapshot,
+  type ExportStage,
+} from './components/ExportModal';
 import { LockScreenOverlay } from './components/LockScreenOverlay';
 import { ARTWORKS, type Artwork } from './data/artworks';
 import { useWallpaperCanvas } from './hooks/useWallpaperCanvas';
 import { createArtworkDeck, type DeckController } from './utils/artworkDeck';
-import { exportWallpaperDataUrl } from './utils/canvasMath';
+import { exportWallpaperDataUrl, type TransformState } from './utils/canvasMath';
 import {
   DEFAULT_SCRIM_PEAK_ALPHA,
   ensureLabelFontsLoaded,
@@ -50,6 +54,14 @@ interface ImageLoadState {
   naturalHeight: number;
 }
 
+interface OutgoingSnapshot {
+  id: string;
+  imageUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  transform: TransformState;
+}
+
 export default function App() {
   const deckRef = useRef<DeckController | null>(null);
   const [historyState, setHistoryState] = useState<{
@@ -68,20 +80,31 @@ export default function App() {
   const [showLabel, setShowLabel] = useState<boolean>(readStoredShowLabel);
   const [scrimPeakAlpha, setScrimPeakAlpha] = useState<number>(DEFAULT_SCRIM_PEAK_ALPHA);
   const [showMaxHint, setShowMaxHint] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportState, setExportState] = useState<{
+  const [exportStage, setExportStage] = useState<'idle' | ExportStage>('idle');
+  const [exportSession, setExportSession] = useState<{
+    artwork: Artwork;
+    crop: ExportCropSnapshot;
     dataUrl: string | null;
-    errorMessage: string | null;
+    reducedMotion: boolean;
   } | null>(null);
+  const [showExportLoader, setShowExportLoader] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showArtistModal, setShowArtistModal] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [showLoader, setShowLoader] = useState(false);
+  const [outgoingSnapshot, setOutgoingSnapshot] = useState<OutgoingSnapshot | null>(null);
 
   const imgRef = useRef<HTMLImageElement | null>(null);
   const preloadedUrlsRef = useRef<Set<string>>(new Set());
   const maxHintTimerRef = useRef<number | null>(null);
   const loaderDelayTimerRef = useRef<number | null>(null);
   const loaderHideTimerRef = useRef<number | null>(null);
+  const clearSnapshotTimerRef = useRef<number | null>(null);
+  const exportLoaderTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const exportRunIdRef = useRef<number>(0);
+  const exportStageRef = useRef<'idle' | ExportStage>('idle');
+  exportStageRef.current = exportStage;
   const loaderShownAtRef = useRef<number>(0);
 
   const clearLoaderTimers = useCallback(() => {
@@ -142,6 +165,8 @@ export default function App() {
     imageState.id === activeArtwork.id &&
     imageState.error;
 
+  const isArtworkVisible = currentImgReady && !showLoader;
+
   const handleReachMaxScale = useCallback(() => {
     setShowMaxHint(true);
     if (maxHintTimerRef.current !== null) {
@@ -158,9 +183,37 @@ export default function App() {
       if (maxHintTimerRef.current !== null) {
         window.clearTimeout(maxHintTimerRef.current);
       }
+      if (clearSnapshotTimerRef.current !== null) {
+        window.clearTimeout(clearSnapshotTimerRef.current);
+      }
+      if (exportLoaderTimerRef.current !== null) {
+        window.clearTimeout(exportLoaderTimerRef.current);
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       clearLoaderTimers();
     };
   }, [clearLoaderTimers]);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMessage(null);
+    }, 3400);
+  }, []);
+
+  const clearExportLoaderTimer = useCallback(() => {
+    if (exportLoaderTimerRef.current !== null) {
+      window.clearTimeout(exportLoaderTimerRef.current);
+      exportLoaderTimerRef.current = null;
+    }
+    setShowExportLoader(false);
+  }, []);
 
   const {
     frameRef,
@@ -174,6 +227,58 @@ export default function App() {
     naturalHeight: currentImgReady ? imageState.naturalHeight : 0,
     onReachMaxScale: handleReachMaxScale,
   });
+
+  // Track the latest loaded painting & transform in refs so switching captures an exact snapshot
+  const lastReadyRef = useRef<OutgoingSnapshot | null>(null);
+  useEffect(() => {
+    if (activeArtwork && currentImgReady) {
+      lastReadyRef.current = {
+        id: activeArtwork.id,
+        imageUrl: activeArtwork.imageUrl,
+        naturalWidth: imageState.naturalWidth,
+        naturalHeight: imageState.naturalHeight,
+        transform,
+      };
+    }
+  }, [
+    activeArtwork,
+    currentImgReady,
+    imageState.naturalHeight,
+    imageState.naturalWidth,
+    transform,
+  ]);
+
+  const captureOutgoingBeforeSwitch = useCallback(() => {
+    if (clearSnapshotTimerRef.current !== null) {
+      window.clearTimeout(clearSnapshotTimerRef.current);
+      clearSnapshotTimerRef.current = null;
+    }
+    if (lastReadyRef.current) {
+      setOutgoingSnapshot(lastReadyRef.current);
+    }
+  }, []);
+
+  // Once the incoming artwork becomes visible, fade out and release the blurred outgoing snapshot
+  useEffect(() => {
+    if (!isArtworkVisible || !outgoingSnapshot) return;
+    if (outgoingSnapshot.id === activeArtwork?.id) {
+      setOutgoingSnapshot(null);
+      return;
+    }
+    if (clearSnapshotTimerRef.current !== null) {
+      window.clearTimeout(clearSnapshotTimerRef.current);
+    }
+    clearSnapshotTimerRef.current = window.setTimeout(() => {
+      clearSnapshotTimerRef.current = null;
+      setOutgoingSnapshot(null);
+    }, 560);
+    return () => {
+      if (clearSnapshotTimerRef.current !== null) {
+        window.clearTimeout(clearSnapshotTimerRef.current);
+        clearSnapshotTimerRef.current = null;
+      }
+    };
+  }, [activeArtwork?.id, isArtworkVisible, outgoingSnapshot]);
 
   // Reset image load state and apply 300ms delayed loader / 600ms minimum display
   useEffect(() => {
@@ -278,62 +383,119 @@ export default function App() {
   historyRef.current = historyState;
 
   const goPrev = useCallback(() => {
-    setHistoryState((prev) =>
-      prev.position > 0 ? { ...prev, position: prev.position - 1 } : prev,
-    );
-  }, []);
+    if (exportStageRef.current !== 'idle') return;
+    const current = historyRef.current;
+    if (current.position === 0) return;
+    captureOutgoingBeforeSwitch();
+    setHistoryState({ ...current, position: current.position - 1 });
+  }, [captureOutgoingBeforeSwitch]);
 
   const goNext = useCallback(() => {
+    if (exportStageRef.current !== 'idle') return;
     const current = historyRef.current;
     // If we stepped back in history, advance along existing history first.
     if (current.position < current.history.length - 1) {
+      captureOutgoingBeforeSwitch();
       setHistoryState({ ...current, position: current.position + 1 });
       return;
     }
     // Only draw a fresh card from queue when advancing past the tail of history.
     const nextId = deckRef.current?.draw() ?? null;
     if (!nextId) return;
+    captureOutgoingBeforeSwitch();
     setHistoryState({
       history: [...current.history, nextId],
       position: current.history.length,
     });
-  }, []);
+  }, [captureOutgoingBeforeSwitch]);
 
   const goToFirst = useCallback(() => {
-    setHistoryState((prev) => ({ ...prev, position: 0 }));
-  }, []);
+    if (exportStageRef.current !== 'idle') return;
+    const current = historyRef.current;
+    if (current.position === 0) return;
+    captureOutgoingBeforeSwitch();
+    setHistoryState({ ...current, position: 0 });
+  }, [captureOutgoingBeforeSwitch]);
 
   // Desktop keyboard navigation
   useEffect(() => {
-    if (exportState || showArtistModal) return;
+    if (exportStage !== 'idle' || showArtistModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'ArrowLeft') goPrev();
       else if (e.key === 'ArrowRight') goNext();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [exportState, goNext, goPrev, showArtistModal]);
+  }, [exportStage, goNext, goPrev, showArtistModal]);
+
+  const handleExportFailure = useCallback(
+    (message: string) => {
+      clearExportLoaderTimer();
+      setExportStage((prev) => (prev === 'idle' ? 'idle' : 'exiting'));
+      showToast(message || '生成失败，请重试');
+    },
+    [clearExportLoaderTimer, showToast],
+  );
 
   const handleGenerateWallpaper = async () => {
-    if (!activeArtwork || !imgRef.current || !currentImgReady || isExporting) return;
-    setIsExporting(true);
+    if (
+      exportStageRef.current !== 'idle' ||
+      !activeArtwork ||
+      !imgRef.current ||
+      !frameRef.current ||
+      !currentImgReady
+    ) {
+      return;
+    }
+
+    const runId = ++exportRunIdRef.current;
+    const fromRect = frameRef.current.getBoundingClientRect();
+    const { metrics, state } = getCommittedExportState();
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    const currentScrimAlpha = showLabel
+      ? measureScrimAlpha(imgRef.current, metrics, state)
+      : DEFAULT_SCRIM_PEAK_ALPHA;
+
+    // Immediately launch FLIP transition + fade home chrome (200ms) while generating in parallel
+    setExportSession({
+      artwork: activeArtwork,
+      crop: {
+        fromRect,
+        naturalWidth: imageState.naturalWidth,
+        naturalHeight: imageState.naturalHeight,
+        transform: state,
+        showLabel,
+        scrimPeakAlpha: currentScrimAlpha,
+      },
+      dataUrl: null,
+      reducedMotion,
+    });
+    setExportStage('entering');
+
+    // Only surface the 3-ring breathing loader if generation + decode exceeds 300ms
+    clearExportLoaderTimer();
+    exportLoaderTimerRef.current = window.setTimeout(() => {
+      exportLoaderTimerRef.current = null;
+      if (exportRunIdRef.current === runId && exportStageRef.current !== 'idle') {
+        setShowExportLoader(true);
+      }
+    }, 300);
 
     try {
       if (showLabel) {
         await ensureLabelFontsLoaded(activeArtwork);
       }
 
+      if (exportRunIdRef.current !== runId) return;
+
       const img = imgRef.current;
       if (!img) {
-        setIsExporting(false);
+        handleExportFailure('画作未就绪，请重试');
         return;
       }
-
-      // Compute exact clamped crop even if a rubber-band spring-back is still settling
-      const { metrics, state } = getCommittedExportState();
-      const exportScrimAlpha = showLabel
-        ? measureScrimAlpha(img, metrics, state)
-        : DEFAULT_SCRIM_PEAK_ALPHA;
 
       const result = exportWallpaperDataUrl(
         img,
@@ -341,19 +503,62 @@ export default function App() {
         state,
         showLabel
           ? (ctx, w, h) =>
-              renderExhibitionLabel(ctx, activeArtwork, w, h, exportScrimAlpha)
+              renderExhibitionLabel(ctx, activeArtwork, w, h, currentScrimAlpha)
           : undefined,
       );
 
+      if (exportRunIdRef.current !== runId) return;
+
       if (result.ok) {
-        setExportState({ dataUrl: result.dataUrl, errorMessage: null });
+        setExportSession((prev) =>
+          prev ? { ...prev, dataUrl: result.dataUrl } : prev,
+        );
       } else {
-        setExportState({ dataUrl: null, errorMessage: result.message });
+        handleExportFailure(result.message || '生成失败，请重试');
       }
-    } finally {
-      setIsExporting(false);
+    } catch {
+      if (exportRunIdRef.current === runId) {
+        handleExportFailure('生成失败，请重试');
+      }
     }
   };
+
+  const getHomeFrameRect = useCallback(() => {
+    return frameRef.current?.getBoundingClientRect() ?? null;
+  }, [frameRef]);
+
+  const handleExportDecodedReady = useCallback(() => {
+    clearExportLoaderTimer();
+  }, [clearExportLoaderTimer]);
+
+  const handleExportDecodeError = useCallback(() => {
+    handleExportFailure('图片解码失败，请重试');
+  }, [handleExportFailure]);
+
+  const handleExportEnterComplete = useCallback(() => {
+    setExportStage((prev) => (prev === 'entering' ? 'open' : prev));
+  }, []);
+
+  const handleExportRequestClose = useCallback(() => {
+    if (exportStageRef.current !== 'open') return;
+    clearExportLoaderTimer();
+    setExportStage('exiting');
+  }, [clearExportLoaderTimer]);
+
+  const handleExportExitComplete = useCallback(() => {
+    exportRunIdRef.current += 1;
+    clearExportLoaderTimer();
+    setExportSession(null);
+    setExportStage('idle');
+  }, [clearExportLoaderTimer]);
+
+  const isExportOverlayOpen = exportStage !== 'idle' && exportSession !== null;
+  // Restore home controls immediately as soon as exit flight begins (no delayed pop-in after mock frame lands)
+  const hideHomeChrome = exportStage === 'entering' || exportStage === 'open';
+  const disableHomeInteractions = exportStage !== 'idle';
+
+  const showBlurredOutgoing =
+    outgoingSnapshot !== null && outgoingSnapshot.id !== activeArtwork?.id;
 
   return (
     <div
@@ -374,39 +579,51 @@ export default function App() {
         }}
       />
 
-      {/* Minimal Top Bar */}
-      <header className="relative z-20 flex h-13 shrink-0 items-center justify-between gap-2 px-3.5 sm:h-14 sm:px-7">
+      {/* Minimal Top Bar: BrandLogo stays visible even on wallpaper save preview */}
+      <header
+        className={`relative flex h-13 shrink-0 items-center justify-between gap-3 px-4 sm:h-14 sm:px-7 ${
+          isExportOverlayOpen ? 'z-[60] pointer-events-none' : 'z-20'
+        }`}
+      >
         <button
           type="button"
           onClick={goToFirst}
+          disabled={disableHomeInteractions}
           aria-label="回到第一幅作品"
-          className="flex shrink-0 items-center transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70"
+          className="flex shrink-0 items-center transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70 disabled:hover:opacity-100"
         >
           <BrandLogo className="h-[14px] w-auto sm:h-[19px]" />
         </button>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        {/* Editorial single-dot micro-switches (no pill, no glass, no sliding track) */}
+        <div
+          className={`flex shrink-0 items-center gap-4 transition-opacity duration-200 ease-out sm:gap-6 ${
+            hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
+          }`}
+        >
           <button
             type="button"
             role="switch"
             aria-checked={showLabel}
             onClick={toggleShowLabel}
-            className="glass-btn-subtle inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full pl-2 pr-1 text-[10px] tracking-[0.03em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 whitespace-nowrap sm:min-h-[30px] sm:gap-2 sm:pl-2.5 sm:pr-1.5 sm:text-[11px] sm:tracking-[0.04em]"
+            className="group inline-flex min-h-[32px] shrink-0 items-center gap-2 py-1 text-[11px] tracking-[0.12em] transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70 whitespace-nowrap"
           >
-            <span>作品信息</span>
             <span
               aria-hidden="true"
-              className={`relative inline-flex h-[15px] w-[26px] shrink-0 items-center rounded-full transition-colors duration-200 sm:h-[16px] sm:w-[28px] ${
-                showLabel ? 'bg-white/88' : 'bg-white/22'
+              className={`h-[6px] w-[6px] shrink-0 rounded-full border transition-all duration-200 ease-out ${
+                showLabel
+                  ? 'border-[#F2EBDD] bg-[#F2EBDD]'
+                  : 'border-[#F2EBDD]/48 bg-transparent group-hover:border-[#F2EBDD]/82'
+              }`}
+            />
+            <span
+              className={`transition-colors duration-200 ${
+                showLabel
+                  ? 'text-[#F2EBDD]/94'
+                  : 'text-[#F2EBDD]/48 group-hover:text-[#F2EBDD]/78'
               }`}
             >
-              <span
-                className={`inline-block h-[10px] w-[10px] transform rounded-full transition-transform duration-200 ease-out sm:h-[11px] sm:w-[11px] ${
-                  showLabel
-                    ? 'translate-x-[13.5px] bg-[#141416] sm:translate-x-[14.5px]'
-                    : 'translate-x-[2.5px] bg-white/92'
-                }`}
-              />
+              作品信息
             </span>
           </button>
 
@@ -415,41 +632,64 @@ export default function App() {
             role="switch"
             aria-checked={showTime}
             onClick={() => setShowTime((prev) => !prev)}
-            className="glass-btn-subtle inline-flex min-h-[28px] shrink-0 items-center gap-1.5 rounded-full pl-2 pr-1 text-[10px] tracking-[0.03em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 whitespace-nowrap sm:min-h-[30px] sm:gap-2 sm:pl-2.5 sm:pr-1.5 sm:text-[11px] sm:tracking-[0.04em]"
+            className="group inline-flex min-h-[32px] shrink-0 items-center gap-2 py-1 text-[11px] tracking-[0.12em] transition-colors duration-200 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70 whitespace-nowrap"
           >
-            <span>预览时间</span>
             <span
               aria-hidden="true"
-              className={`relative inline-flex h-[15px] w-[26px] shrink-0 items-center rounded-full transition-colors duration-200 sm:h-[16px] sm:w-[28px] ${
-                showTime ? 'bg-white/88' : 'bg-white/22'
+              className={`h-[6px] w-[6px] shrink-0 rounded-full border transition-all duration-200 ease-out ${
+                showTime
+                  ? 'border-[#F2EBDD] bg-[#F2EBDD]'
+                  : 'border-[#F2EBDD]/48 bg-transparent group-hover:border-[#F2EBDD]/82'
+              }`}
+            />
+            <span
+              className={`transition-colors duration-200 ${
+                showTime
+                  ? 'text-[#F2EBDD]/94'
+                  : 'text-[#F2EBDD]/48 group-hover:text-[#F2EBDD]/78'
               }`}
             >
-              <span
-                className={`inline-block h-[10px] w-[10px] transform rounded-full transition-transform duration-200 ease-out sm:h-[11px] sm:w-[11px] ${
-                  showTime
-                    ? 'translate-x-[13.5px] bg-[#141416] sm:translate-x-[14.5px]'
-                    : 'translate-x-[2.5px] bg-white/92'
-                }`}
-              />
+              预览时间
             </span>
           </button>
         </div>
       </header>
 
       {/* Main Studio Canvas Stage */}
-      <main className="relative z-10 flex min-h-0 flex-1 items-center justify-center px-1 sm:px-6">
-        {/* Previous Arrow */}
-        <div className="flex w-10 shrink-0 items-center justify-center sm:w-14">
+      <main
+        className={`relative z-10 flex min-h-0 flex-1 items-center justify-center px-1 sm:px-6 ${
+          disableHomeInteractions ? 'pointer-events-none' : ''
+        }`}
+      >
+        {/* Bare Editorial Previous Chevron */}
+        <div
+          className={`flex w-9 shrink-0 items-center justify-center transition-opacity duration-200 ease-out sm:w-14 ${
+            hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
+          }`}
+        >
           <button
             type="button"
             onClick={goPrev}
-            disabled={historyState.position === 0}
+            disabled={historyState.position === 0 || disableHomeInteractions}
             aria-label="上一幅作品"
-            className={`glass-btn-subtle inline-flex h-8 w-8 items-center justify-center rounded-full transition-all duration-200 active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 sm:h-9 sm:w-9 ${
+            className={`group inline-flex h-14 w-9 items-center justify-center text-[#F2EBDD]/60 transition-all duration-200 hover:text-[#F2EBDD] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 sm:h-16 sm:w-12 ${
               historyState.position === 0 ? 'pointer-events-none opacity-0' : 'opacity-100'
             }`}
           >
-            <ChevronLeft className="h-4 w-4" strokeWidth={1.6} />
+            <svg
+              viewBox="0 0 18 42"
+              fill="none"
+              aria-hidden="true"
+              className="h-9 w-[14px] transition-transform duration-200 ease-out group-hover:-translate-x-0.5 sm:h-11 sm:w-[17px]"
+            >
+              <path
+                d="M15.5 2.5L2.5 21L15.5 39.5"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
 
@@ -458,14 +698,16 @@ export default function App() {
           <div
             ref={frameRef}
             className={`studio-canvas relative aspect-[9/19.5] w-[min(100%,calc(min(77dvh,800px)*9/19.5))] max-h-full overflow-hidden rounded-[26px] shadow-[0_30px_90px_-24px_rgba(0,0,0,0.62)] ring-1 ring-white/14 transition-colors duration-700 ease-out sm:rounded-[30px] ${
-              isEndCard
+              isExportOverlayOpen ? 'opacity-0' : 'opacity-100'
+            } ${
+              isEndCard || disableHomeInteractions
                 ? ''
                 : isInteracting
                   ? 'cursor-grabbing'
                   : 'cursor-grab'
             }`}
             style={{ backgroundColor: activeThemeColor }}
-            {...(!isEndCard ? handlers : {})}
+            {...(!isEndCard && !disableHomeInteractions ? handlers : {})}
           >
             {isEndCard ? (
               <EndCard
@@ -476,21 +718,47 @@ export default function App() {
             ) : (
               activeArtwork && (
                 <>
+                  {/* Blurred outgoing artwork layer so switching never flashes a flat solid rectangle */}
+                  {showBlurredOutgoing && (
+                    <div
+                      aria-hidden="true"
+                      className={`prev-backdrop-blur pointer-events-none absolute inset-0 z-0 overflow-hidden ${
+                        isArtworkVisible ? 'opacity-0' : 'opacity-100'
+                      }`}
+                    >
+                      <img
+                        src={outgoingSnapshot.imageUrl}
+                        alt=""
+                        crossOrigin="anonymous"
+                        referrerPolicy="no-referrer"
+                        draggable={false}
+                        className="absolute top-1/2 left-1/2 max-w-none max-h-none select-none"
+                        style={{
+                          width: `${outgoingSnapshot.naturalWidth}px`,
+                          height: `${outgoingSnapshot.naturalHeight}px`,
+                          transform: `translate3d(calc(-50% + ${outgoingSnapshot.transform.x}px), calc(-50% + ${outgoingSnapshot.transform.y}px), 0) scale(${outgoingSnapshot.transform.scale})`,
+                          transformOrigin: 'center center',
+                        }}
+                      />
+                      <div className="absolute inset-0 bg-black/14" />
+                    </div>
+                  )}
+
                   {/* Loading indicator (300ms delay, 600ms min duration, pure SVG animation) */}
                   <ArtzooomLoader hidden={!showLoader} />
 
                   {/* Load error graceful recovery */}
                   {currentImgError && !showLoader && (
-                    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 px-6 text-center">
-                      <p className="text-[13px] tracking-[0.03em] text-white/75">
+                    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3.5 px-6 text-center">
+                      <p className="text-[13px] tracking-[0.06em] text-[#F2EBDD]/82">
                         该画作暂未加载成功
                       </p>
                       <button
                         type="button"
                         onClick={() => setReloadNonce((n) => n + 1)}
-                        className="glass-btn-subtle inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3.5 text-[11px] tracking-[0.04em] transition-all active:scale-[0.97]"
+                        className="hairline-capsule-subtle inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-4 text-[11px] tracking-[0.1em] active:scale-[0.97]"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.4} aria-hidden="true" />
                         <span>重新加载</span>
                       </button>
                     </div>
@@ -529,8 +797,8 @@ export default function App() {
                         naturalHeight: 0,
                       });
                     }}
-                    className={`pointer-events-none absolute top-1/2 left-1/2 max-w-none max-h-none select-none will-change-transform transition-opacity duration-500 ${
-                      currentImgReady && !showLoader ? 'opacity-100' : 'opacity-0'
+                    className={`pointer-events-none absolute top-1/2 left-1/2 z-[5] max-w-none max-h-none select-none will-change-transform transition-opacity duration-500 ${
+                      isArtworkVisible ? 'opacity-100' : 'opacity-0'
                     }`}
                     style={
                       currentImgReady
@@ -547,15 +815,15 @@ export default function App() {
                   {/* WYSIWYG Exhibition Label Canvas Overlay (matches exported JPEG exactly) */}
                   <ExhibitionLabelCanvas
                     artwork={activeArtwork}
-                    visible={showLabel && currentImgReady && !showLoader}
+                    visible={showLabel && isArtworkVisible}
                     scrimPeakAlpha={scrimPeakAlpha}
                   />
 
                   {/* Pure HTML Lockscreen Time Overlay (preview only, never exported) */}
                   <LockScreenOverlay
-                    showTime={showTime}
-                    showLabel={showLabel && currentImgReady && !showLoader}
-                    showMaxHint={showMaxHint}
+                    showTime={showTime && !disableHomeInteractions}
+                    showLabel={showLabel && isArtworkVisible}
+                    showMaxHint={showMaxHint && !disableHomeInteractions}
                   />
                 </>
               )
@@ -563,43 +831,82 @@ export default function App() {
           </div>
         </div>
 
-        {/* Next Arrow */}
-        <div className="flex w-10 shrink-0 items-center justify-center sm:w-14">
+        {/* Bare Editorial Next Chevron */}
+        <div
+          className={`flex w-9 shrink-0 items-center justify-center transition-opacity duration-200 ease-out sm:w-14 ${
+            hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
+          }`}
+        >
           <button
             type="button"
             onClick={goNext}
-            disabled={isEndCard}
+            disabled={isEndCard || disableHomeInteractions}
             aria-label="下一幅作品"
-            className="glass-btn-subtle inline-flex h-8 w-8 items-center justify-center rounded-full opacity-100 transition-all duration-200 active:scale-95 focus-visible:outline-2 focus-visible:outline-white/70 sm:h-9 sm:w-9"
+            className="group inline-flex h-14 w-9 items-center justify-center text-[#F2EBDD]/60 transition-all duration-200 hover:text-[#F2EBDD] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 sm:h-16 sm:w-12"
           >
-            <ChevronRight className="h-4 w-4" strokeWidth={1.6} />
+            <svg
+              viewBox="0 0 18 42"
+              fill="none"
+              aria-hidden="true"
+              className="h-9 w-[14px] transition-transform duration-200 ease-out group-hover:translate-x-0.5 sm:h-11 sm:w-[17px]"
+            >
+              <path
+                d="M2.5 2.5L15.5 21L2.5 39.5"
+                stroke="currentColor"
+                strokeWidth="1.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
       </main>
 
-      {/* Bottom Controls: Primary Export Action Only */}
-      <footer className="relative z-20 flex shrink-0 items-center justify-center px-5 pt-3 pb-6 sm:pb-8">
+      {/* Bottom Controls: Hairline Capsule Export Action Only */}
+      <footer
+        className={`relative z-20 flex shrink-0 items-center justify-center px-5 pt-3 pb-6 transition-opacity duration-200 ease-out sm:pb-8 ${
+          hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
+        }`}
+      >
         <div className="flex h-[40px] items-center justify-center">
           {!isEndCard && (
             <button
               type="button"
               onClick={handleGenerateWallpaper}
-              disabled={!currentImgReady || isExporting}
-              className="glass-btn-primary inline-flex min-h-[38px] items-center justify-center rounded-full px-7 py-2 text-[12px] font-medium tracking-[0.08em] transition-all duration-150 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              disabled={!currentImgReady || disableHomeInteractions}
+              className="hairline-capsule inline-flex min-h-[38px] items-center justify-center rounded-full px-8 py-2 text-[12px] font-normal tracking-[0.18em] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap"
             >
-              {isExporting ? '生成中…' : '生成壁纸'}
+              生成壁纸
             </button>
           )}
         </div>
       </footer>
 
-      {/* Wallpaper Export Modal */}
-      {exportState && activeArtwork && (
+      {/* Calm retry toast on export failure */}
+      {toastMessage && (
+        <div
+          role="alert"
+          className="pointer-events-none fixed bottom-22 left-1/2 z-[60] -translate-x-1/2 rounded-full border border-[#F2EBDD]/24 bg-[#141518]/92 px-4 py-2 text-[12px] tracking-[0.06em] text-[#F2EBDD]/92 whitespace-nowrap animate-gallery-in"
+        >
+          {toastMessage}
+        </div>
+      )}
+
+      {/* Wallpaper Export Shared-Element Modal */}
+      {isExportOverlayOpen && exportSession && (
         <ExportModal
-          artwork={activeArtwork}
-          dataUrl={exportState.dataUrl}
-          errorMessage={exportState.errorMessage}
-          onClose={() => setExportState(null)}
+          artwork={exportSession.artwork}
+          stage={exportStage as ExportStage}
+          crop={exportSession.crop}
+          dataUrl={exportSession.dataUrl}
+          reducedMotion={exportSession.reducedMotion}
+          showSlowLoader={showExportLoader}
+          getHomeFrameRect={getHomeFrameRect}
+          onDecodedReady={handleExportDecodedReady}
+          onDecodeError={handleExportDecodeError}
+          onEnterComplete={handleExportEnterComplete}
+          onRequestClose={handleExportRequestClose}
+          onExitComplete={handleExportExitComplete}
         />
       )}
 

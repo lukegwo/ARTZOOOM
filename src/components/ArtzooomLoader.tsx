@@ -9,7 +9,7 @@ export function ArtzooomLoader({ hidden }: ArtzooomLoaderProps) {
       hidden={hidden}
       role="status"
       aria-label="加载中"
-      className="artzooom-loader-overlay pointer-events-none absolute inset-0 z-10 flex items-center justify-center px-8"
+      className="artzooom-loader-overlay pointer-events-none absolute inset-0 z-20 flex items-center justify-center px-8"
     >
       <svg
         className="artzooom-loader"

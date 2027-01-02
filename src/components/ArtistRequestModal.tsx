@@ -53,7 +53,7 @@ export function ArtistRequestModal({ onClose }: ArtistRequestModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="告诉我们你想看哪位画家"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/68 px-5 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/76 px-5"
       onClick={onClose}
     >
       <div
@@ -76,9 +76,9 @@ export function ArtistRequestModal({ onClose }: ArtistRequestModalProps) {
             type="button"
             onClick={onClose}
             aria-label="关闭"
-            className="glass-btn-subtle inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all active:scale-95"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center text-[#F2EBDD]/60 transition-all hover:text-[#F2EBDD] active:scale-95"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-[17px] w-[17px]" strokeWidth={1.25} />
           </button>
         </div>
 
@@ -93,7 +93,7 @@ export function ArtistRequestModal({ onClose }: ArtistRequestModalProps) {
             <button
               type="button"
               onClick={onClose}
-              className="glass-btn-primary mt-6 inline-flex min-h-[38px] w-full items-center justify-center rounded-full px-5 text-[12px] font-medium tracking-[0.06em] transition-all active:scale-[0.97]"
+              className="hairline-capsule mt-6 inline-flex min-h-[38px] w-full items-center justify-center rounded-full px-5 text-[12px] font-normal tracking-[0.14em] active:scale-[0.97]"
             >
               完成
             </button>
@@ -117,7 +117,7 @@ export function ArtistRequestModal({ onClose }: ArtistRequestModalProps) {
             <button
               type="submit"
               disabled={!value.trim()}
-              className="glass-btn-primary inline-flex min-h-[38px] w-full items-center justify-center rounded-full px-5 text-[12px] font-medium tracking-[0.06em] transition-all active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40"
+              className="hairline-capsule inline-flex min-h-[38px] w-full items-center justify-center rounded-full px-5 text-[12px] font-normal tracking-[0.14em] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-35"
             >
               提交心愿
             </button>
