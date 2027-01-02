@@ -17,6 +17,7 @@ interface UseWallpaperCanvasOptions {
   naturalWidth: number;
   naturalHeight: number;
   onReachMaxScale?: () => void;
+  onFirstInteract?: () => void;
 }
 
 const DEFAULT_STATE: TransformState = { scale: 1, x: 0, y: 0 };
@@ -34,6 +35,7 @@ export function useWallpaperCanvas({
   naturalWidth,
   naturalHeight,
   onReachMaxScale,
+  onFirstInteract,
 }: UseWallpaperCanvasOptions) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [frameSize, setFrameSize] = useState<{ width: number; height: number }>({
@@ -79,6 +81,15 @@ export function useWallpaperCanvas({
 
   const onReachMaxScaleRef = useRef(onReachMaxScale);
   onReachMaxScaleRef.current = onReachMaxScale;
+  const onFirstInteractRef = useRef(onFirstInteract);
+  onFirstInteractRef.current = onFirstInteract;
+  const firstInteractFiredRef = useRef(false);
+
+  const notifyFirstInteract = useCallback(() => {
+    if (firstInteractFiredRef.current) return;
+    firstInteractFiredRef.current = true;
+    onFirstInteractRef.current?.();
+  }, []);
 
   const triggerMaxHint = useCallback(() => {
     const now = performance.now();
@@ -325,6 +336,7 @@ export function useWallpaperCanvas({
   const onPointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!pointersRef.current.has(e.pointerId)) return;
+      notifyFirstInteract();
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       const m = metricsRef.current;
@@ -378,7 +390,7 @@ export function useWallpaperCanvas({
         }
       }
     },
-    [setVisualState, toFrameRelative, triggerMaxHint],
+    [notifyFirstInteract, setVisualState, toFrameRelative, triggerMaxHint],
   );
 
   const handlePointerRelease = useCallback(
@@ -408,13 +420,16 @@ export function useWallpaperCanvas({
             const hasHeadroom = m.maxScale > m.coverScale * 1.015;
 
             if (!hasHeadroom) {
+              notifyFirstInteract();
               triggerMaxHint();
             } else if (cur.scale > m.coverScale * 1.05) {
+              notifyFirstInteract();
               animateTo({ scale: m.coverScale, x: 0, y: 0 }, 300);
               setIsInteracting(false);
               gestureRef.current.mode = 'none';
               return;
             } else {
+              notifyFirstInteract();
               const targetScale = m.maxScale;
               const anchorX = (rel.x - cur.x) / cur.scale;
               const anchorY = (rel.y - cur.y) / cur.scale;
@@ -450,6 +465,7 @@ export function useWallpaperCanvas({
     [
       animateTo,
       beginGestureFromActivePointers,
+      notifyFirstInteract,
       springBackIfNeeded,
       toFrameRelative,
       triggerMaxHint,
@@ -464,6 +480,7 @@ export function useWallpaperCanvas({
     const onWheel = (e: WheelEvent) => {
       if (naturalWidth === 0 || naturalHeight === 0) return;
       e.preventDefault();
+      notifyFirstInteract();
       stopAnimation();
 
       const m = metricsRef.current;
@@ -528,6 +545,7 @@ export function useWallpaperCanvas({
   }, [
     naturalHeight,
     naturalWidth,
+    notifyFirstInteract,
     setVisualState,
     springBackIfNeeded,
     stopAnimation,

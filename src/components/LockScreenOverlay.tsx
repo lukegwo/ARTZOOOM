@@ -56,15 +56,11 @@ export function LockScreenOverlay({
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between">
-      {/* Gentle top scrim visible only when the preview clock is shown */}
+      {/* Pure HTML lock screen clock without any dark gradient mask */}
       <div
         className={`flex flex-col items-center px-5 pt-11 pb-12 text-center transition-opacity duration-300 ease-out ${
           showTime ? 'opacity-100' : 'opacity-0'
         }`}
-        style={{
-          background:
-            'linear-gradient(to bottom, rgba(0,0,0,0.40) 0%, rgba(0,0,0,0.16) 58%, rgba(0,0,0,0) 100%)',
-        }}
       >
         {/* Minimal iOS-inspired lock screen time preview (pure HTML, never drawn to Canvas) */}
         <div

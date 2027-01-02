@@ -35,6 +35,8 @@ import {
 const ARTWORK_IDS = ARTWORKS.map((art) => art.id);
 const ARTWORK_BY_ID = new Map<string, Artwork>(ARTWORKS.map((art) => [art.id, art]));
 const SHOW_LABEL_STORAGE_KEY = 'artzooom_show_label_v1';
+const CANVAS_INTERACTED_STORAGE_KEY = 'artzooom_canvas_interacted_v1';
+const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
 
 const CROSSFADE_DURATION_MS = 450;
 const LOADER_DELAY_MS = 300;
@@ -89,6 +91,39 @@ function writeStoredShowLabel(value: boolean): void {
   } catch {
     // Gracefully ignore unavailable storage
   }
+}
+
+function readStoredCanvasInteracted(): boolean {
+  try {
+    return window.localStorage.getItem(CANVAS_INTERACTED_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredCanvasInteracted(): void {
+  try {
+    window.localStorage.setItem(CANVAS_INTERACTED_STORAGE_KEY, 'true');
+  } catch {
+    // Gracefully ignore unavailable storage
+  }
+}
+
+function detectIsMobileViewport(): boolean {
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent || '';
+    const platform = navigator.platform || '';
+    const maxTouch = navigator.maxTouchPoints || 0;
+    const isIOS =
+      /iPad|iPhone|iPod/i.test(ua) || (platform === 'MacIntel' && maxTouch > 1);
+    const isAndroid = /Android/i.test(ua);
+    const isMobileUA = /Mobile|Tablet|Silk|Kindle|Opera Mini|IEMobile/i.test(ua);
+    if (isIOS || isAndroid || isMobileUA) return true;
+  }
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches;
+  }
+  return false;
 }
 
 const EMPTY_SLOT: SlotContent = {
@@ -158,6 +193,9 @@ export default function App() {
 
   const [showTime, setShowTime] = useState(true);
   const [showLabel, setShowLabel] = useState<boolean>(readStoredShowLabel);
+  const [hasInteracted, setHasInteracted] = useState<boolean>(readStoredCanvasInteracted);
+  const [isMobileHint, setIsMobileHint] = useState<boolean>(detectIsMobileViewport);
+  const [isNudging, setIsNudging] = useState(false);
   const [showMaxHint, setShowMaxHint] = useState(false);
   const [exportStage, setExportStage] = useState<'idle' | ExportStage>('idle');
   const [exportSession, setExportSession] = useState<{
@@ -169,6 +207,9 @@ export default function App() {
   const [showExportLoader, setShowExportLoader] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showArtistModal, setShowArtistModal] = useState(false);
+  const nudgePlayedRef = useRef(false);
+  const nudgeStartTimerRef = useRef<number | null>(null);
+  const nudgeEndTimerRef = useRef<number | null>(null);
 
   // Permanent DOM refs for both artwork <img> elements (never keyed/remounted)
   const slot0ImgRef = useRef<HTMLImageElement | null>(null);
@@ -263,6 +304,78 @@ export default function App() {
     setShowExportLoader(false);
   }, []);
 
+  const handleFirstCanvasInteract = useCallback(() => {
+    if (nudgeStartTimerRef.current !== null) {
+      window.clearTimeout(nudgeStartTimerRef.current);
+      nudgeStartTimerRef.current = null;
+    }
+    if (nudgeEndTimerRef.current !== null) {
+      window.clearTimeout(nudgeEndTimerRef.current);
+      nudgeEndTimerRef.current = null;
+    }
+    nudgePlayedRef.current = true;
+    setIsNudging(false);
+    setHasInteracted((prev) => {
+      if (prev) return prev;
+      writeStoredCanvasInteracted();
+      return true;
+    });
+  }, []);
+
+  // Track responsive mobile/desktop viewport live so hint copy adapts cleanly
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia(MOBILE_BREAKPOINT_QUERY);
+    const update = () => setIsMobileHint(detectIsMobileViewport());
+    update();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', update);
+      return () => mq.removeEventListener('change', update);
+    }
+    mq.addListener(update);
+    return () => mq.removeListener(update);
+  }, []);
+
+  // Gentle one-time 1.04 zoom nudge once first painting settles (if user has never interacted)
+  useEffect(() => {
+    if (
+      hasInteracted ||
+      nudgePlayedRef.current ||
+      !displayedArtwork ||
+      switchPhase !== 'idle' ||
+      exportStage !== 'idle'
+    ) {
+      return;
+    }
+    nudgeStartTimerRef.current = window.setTimeout(() => {
+      nudgeStartTimerRef.current = null;
+      if (nudgePlayedRef.current) return;
+      nudgePlayedRef.current = true;
+      setIsNudging(true);
+      nudgeEndTimerRef.current = window.setTimeout(() => {
+        nudgeEndTimerRef.current = null;
+        setIsNudging(false);
+      }, 1450);
+    }, 450);
+    return () => {
+      if (nudgeStartTimerRef.current !== null) {
+        window.clearTimeout(nudgeStartTimerRef.current);
+        nudgeStartTimerRef.current = null;
+      }
+    };
+  }, [displayedArtwork, exportStage, hasInteracted, switchPhase]);
+
+  useEffect(() => {
+    return () => {
+      if (nudgeStartTimerRef.current !== null) {
+        window.clearTimeout(nudgeStartTimerRef.current);
+      }
+      if (nudgeEndTimerRef.current !== null) {
+        window.clearTimeout(nudgeEndTimerRef.current);
+      }
+    };
+  }, []);
+
   const {
     frameRef,
     transform,
@@ -275,6 +388,7 @@ export default function App() {
     naturalWidth: displayedSlot.artwork ? displayedSlot.naturalWidth : 0,
     naturalHeight: displayedSlot.artwork ? displayedSlot.naturalHeight : 0,
     onReachMaxScale: handleReachMaxScale,
+    onFirstInteract: handleFirstCanvasInteract,
   });
 
   // Preload & decode prev 1–2 and next 1–2 artworks silently into bounded LRU cache
@@ -815,17 +929,38 @@ export default function App() {
   );
 
   const handleGenerateWallpaper = async () => {
-    const activeImgEl = getSlotImgEl(activeSlotRef.current);
-    const activeContent = slotsRef.current[activeSlotRef.current];
+    const activeSlotIdx = activeSlotRef.current;
+    const activeImgEl = getSlotImgEl(activeSlotIdx);
+    const activeContent = slotsRef.current[activeSlotIdx];
     if (
       exportStageRef.current !== 'idle' ||
-      switchPhaseRef.current !== 'idle' ||
+      switchPhaseRef.current === 'transitioning' ||
       !activeContent.artwork ||
       !activeImgEl ||
       !frameRef.current ||
       activeContent.naturalWidth <= 0
     ) {
       return;
+    }
+
+    // If a next/prev image is still downloading in the background, cancel it cleanly
+    // and export the currently displayed painting immediately (zero button flicker).
+    if (switchPhaseRef.current === 'loading') {
+      switchRunIdRef.current += 1;
+      clearSwitchTimers();
+      loaderShownAtRef.current = 0;
+      setLoaderVisible(false);
+      setSwitchPhase('idle');
+      setSlotVisuals((prev) => {
+        const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+        next[activeSlotIdx] = {
+          ...next[activeSlotIdx],
+          opacity: 1,
+          filter: 'brightness(1)',
+          transition: 'filter 200ms ease-out',
+        };
+        return next;
+      });
     }
 
     const artwork = activeContent.artwork;
@@ -939,9 +1074,7 @@ export default function App() {
   const isTransitioning = switchPhase === 'transitioning';
   const isInitialError = !displayedArtwork && failedSwitch !== null;
   const canGenerate =
-    displayedArtwork !== null &&
-    displayedSlot.naturalWidth > 0 &&
-    switchPhase === 'idle';
+    displayedArtwork !== null && displayedSlot.naturalWidth > 0;
 
   const renderArtworkSlot = (slotIdx: SlotIndex) => {
     const content = slots[slotIdx];
@@ -954,6 +1087,9 @@ export default function App() {
     const hasDims = content.naturalWidth > 0 && content.naturalHeight > 0;
     const imgRefProp = slotIdx === 0 ? slot0ImgRef : slot1ImgRef;
 
+    const shouldNudgeThisSlot =
+      isNudging && isActiveLive && content.artwork !== null;
+
     return (
       <div
         aria-hidden={slotIdx !== activeSlot && slotIdx !== incomingSlot}
@@ -965,34 +1101,40 @@ export default function App() {
           willChange: 'opacity',
         }}
       >
-        <img
-          ref={imgRefProp}
-          src={content.src || undefined}
-          alt={
-            slotIdx === activeSlot && content.artwork
-              ? `${content.artwork.titleZh} — ${content.artwork.artist}, ${content.artwork.year}`
-              : ''
-          }
-          crossOrigin="anonymous"
-          referrerPolicy="no-referrer"
-          draggable={false}
-          decoding="async"
-          className="pointer-events-none absolute top-1/2 left-1/2 max-w-none max-h-none select-none will-change-transform"
-          style={{
-            width: hasDims ? `${content.naturalWidth}px` : undefined,
-            height: hasDims ? `${content.naturalHeight}px` : undefined,
-            transform: tx
-              ? `translate3d(calc(-50% + ${tx.x}px), calc(-50% + ${tx.y}px), 0) scale(${tx.scale})`
-              : 'translate3d(-50%, -50%, 0) scale(1)',
-            transformOrigin: 'center center',
-            filter: visual.filter,
-            transition: isActiveLive
-              ? visual.transition
-              : visual.transition.includes('transform')
-                ? `transform ${CROSSFADE_DURATION_MS}ms ease-in-out, filter 200ms ease-out`
-                : 'filter 200ms ease-out',
-          }}
-        />
+        <div
+          className={`pointer-events-none absolute inset-0 ${
+            shouldNudgeThisSlot ? 'canvas-nudge-once' : ''
+          }`}
+        >
+          <img
+            ref={imgRefProp}
+            src={content.src || undefined}
+            alt={
+              slotIdx === activeSlot && content.artwork
+                ? `${content.artwork.titleZh} — ${content.artwork.artist}, ${content.artwork.year}`
+                : ''
+            }
+            crossOrigin="anonymous"
+            referrerPolicy="no-referrer"
+            draggable={false}
+            decoding="async"
+            className="pointer-events-none absolute top-1/2 left-1/2 max-w-none max-h-none select-none will-change-transform"
+            style={{
+              width: hasDims ? `${content.naturalWidth}px` : undefined,
+              height: hasDims ? `${content.naturalHeight}px` : undefined,
+              transform: tx
+                ? `translate3d(calc(-50% + ${tx.x}px), calc(-50% + ${tx.y}px), 0) scale(${tx.scale})`
+                : 'translate3d(-50%, -50%, 0) scale(1)',
+              transformOrigin: 'center center',
+              filter: visual.filter,
+              transition: isActiveLive
+                ? visual.transition
+                : visual.transition.includes('transform')
+                  ? `transform ${CROSSFADE_DURATION_MS}ms ease-in-out, filter 200ms ease-out`
+                  : 'filter 200ms ease-out',
+            }}
+          />
+        </div>
       </div>
     );
   };
@@ -1264,12 +1406,22 @@ export default function App() {
         </div>
       </main>
 
-      {/* Bottom Controls: Hairline Capsule Export Action Only */}
+      {/* Bottom Controls: First-time gesture hint + Hairline Capsule Export Action */}
       <footer
-        className={`relative z-20 flex shrink-0 items-center justify-center px-5 pt-3 pb-6 transition-opacity duration-200 ease-out sm:pb-8 ${
+        className={`relative z-20 flex shrink-0 flex-col items-center justify-center gap-2 px-5 pt-2 pb-6 transition-opacity duration-200 ease-out sm:pb-8 ${
           hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
         }`}
       >
+        <p
+          aria-hidden={hasInteracted || !displayedArtwork || Boolean(failedSwitch)}
+          className={`no-touch-callout pointer-events-none h-[16px] text-center text-[11px] font-normal tracking-[0.1em] text-[#F2EBDD]/52 transition-opacity duration-350 ease-out ${
+            !hasInteracted && displayedArtwork !== null && !failedSwitch
+              ? 'opacity-100'
+              : 'opacity-0'
+          }`}
+        >
+          {isMobileHint ? '双指缩放 / 拖动调整构图' : '拖动移动，滚轮缩放'}
+        </p>
         <div className="flex h-[40px] items-center justify-center">
           {!isEndCard && (
             <button

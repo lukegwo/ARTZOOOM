@@ -221,3 +221,26 @@
   }
 }
 
+@keyframes canvasNudgeZoom {
+  0% {
+    transform: scale(1);
+  }
+  42% {
+    transform: scale(1.04);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.canvas-nudge-once {
+  animation: canvasNudgeZoom 1400ms cubic-bezier(0.37, 0, 0.63, 1) 1 forwards;
+  transform-origin: center center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-nudge-once {
+    animation: none;
+  }
+}
+
