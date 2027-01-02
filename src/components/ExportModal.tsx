@@ -94,6 +94,7 @@ export function ExportModal({
   const [decodedReady, setDecodedReady] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
   const [pressCueVisible, setPressCueVisible] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<'none' | 'longpress' | 'download'>('none');
   const [slotBaseWidth, setSlotBaseWidth] = useState<number>(0);
 
   const slotRef = useRef<HTMLDivElement | null>(null);
@@ -103,6 +104,9 @@ export function ExportModal({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const hasPlayedEnterRef = useRef(false);
   const hasPlayedExitRef = useRef(false);
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const saveNoticeDelayRef = useRef<number | null>(null);
+  const saveNoticeClearRef = useRef<number | null>(null);
 
   // Track responsive mobile/desktop layout live
   useEffect(() => {
@@ -209,6 +213,15 @@ export function ExportModal({
     hasPlayedExitRef.current = true;
     setChromeVisible(false);
     setPressCueVisible(false);
+    setSaveNotice('none');
+    if (saveNoticeDelayRef.current !== null) {
+      window.clearTimeout(saveNoticeDelayRef.current);
+      saveNoticeDelayRef.current = null;
+    }
+    if (saveNoticeClearRef.current !== null) {
+      window.clearTimeout(saveNoticeClearRef.current);
+      saveNoticeClearRef.current = null;
+    }
 
     const slot = slotRef.current;
     const overlay = overlayOpacityRef.current;
@@ -315,6 +328,86 @@ export function ExportModal({
     };
   }, [dataUrl, onDecodeError, onDecodedReady]);
 
+  const clearSaveNoticeTimers = useCallback(() => {
+    if (saveNoticeDelayRef.current !== null) {
+      window.clearTimeout(saveNoticeDelayRef.current);
+      saveNoticeDelayRef.current = null;
+    }
+    if (saveNoticeClearRef.current !== null) {
+      window.clearTimeout(saveNoticeClearRef.current);
+      saveNoticeClearRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearSaveNoticeTimers, [clearSaveNoticeTimers]);
+
+  const triggerSaveNotice = useCallback(
+    (kind: 'longpress' | 'download') => {
+      if (!isMobile || stage !== 'open') return;
+      clearSaveNoticeTimers();
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Silently ignore unsupported vibration API
+      }
+      setSaveNotice(kind);
+      saveNoticeClearRef.current = window.setTimeout(() => {
+        saveNoticeClearRef.current = null;
+        setSaveNotice('none');
+      }, 4200);
+    },
+    [clearSaveNoticeTimers, isMobile, stage],
+  );
+
+  // Passive long-press listeners on the finished JPEG (never call preventDefault so native Save menu works)
+  const handleImgTouchStart = useCallback(
+    (e: React.TouchEvent<HTMLImageElement>) => {
+      if (!isMobile || stage !== 'open' || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      touchStartRef.current = { x: t.clientX, y: t.clientY, time: performance.now() };
+    },
+    [isMobile, stage],
+  );
+
+  const handleImgTouchMove = useCallback((e: React.TouchEvent<HTMLImageElement>) => {
+    const start = touchStartRef.current;
+    if (!start || e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    const t = e.touches[0];
+    if (Math.hypot(t.clientX - start.x, t.clientY - start.y) > 14) {
+      touchStartRef.current = null;
+    }
+  }, []);
+
+  const handleImgTouchEnd = useCallback(() => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || !isMobile || stage !== 'open') return;
+    if (performance.now() - start.time >= 480) {
+      if (saveNoticeDelayRef.current !== null) {
+        window.clearTimeout(saveNoticeDelayRef.current);
+      }
+      saveNoticeDelayRef.current = window.setTimeout(() => {
+        saveNoticeDelayRef.current = null;
+        triggerSaveNotice('longpress');
+      }, 280);
+    }
+  }, [isMobile, stage, triggerSaveNotice]);
+
+  const handleImgContextMenu = useCallback(() => {
+    if (!isMobile || stage !== 'open') return;
+    touchStartRef.current = null;
+    if (saveNoticeDelayRef.current !== null) {
+      window.clearTimeout(saveNoticeDelayRef.current);
+    }
+    saveNoticeDelayRef.current = window.setTimeout(() => {
+      saveNoticeDelayRef.current = null;
+      triggerSaveNotice('longpress');
+    }, 360);
+  }, [isMobile, stage, triggerSaveNotice]);
+
   const canShowPressCue = isMobile && stage === 'open' && decodedReady;
   useEffect(() => {
     if (!canShowPressCue) {
@@ -347,7 +440,10 @@ export function ExportModal({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-  }, [artwork.titleZh, dataUrl, stage]);
+    if (isMobile) {
+      triggerSaveNotice('download');
+    }
+  }, [artwork.titleZh, dataUrl, isMobile, stage, triggerSaveNotice]);
 
   const handleBackdropClick = useCallback(() => {
     if (stage === 'open') onRequestClose();
@@ -455,6 +551,11 @@ export function ExportModal({
               ref={finishedImgRef}
               src={dataUrl}
               alt={`${artwork.titleZh} 裁切壁纸预览`}
+              onTouchStart={handleImgTouchStart}
+              onTouchMove={handleImgTouchMove}
+              onTouchEnd={handleImgTouchEnd}
+              onTouchCancel={handleImgTouchEnd}
+              onContextMenu={handleImgContextMenu}
               className={`wallpaper-preview-img absolute inset-0 z-10 h-full w-full object-cover transition-opacity duration-200 ease-out ${
                 decodedReady ? 'opacity-100' : 'opacity-0'
               }`}
@@ -468,12 +569,12 @@ export function ExportModal({
             </div>
           )}
 
-          {/* Persistent subtle breathing press-ring cue, delayed slightly and faded in gently */}
+          {/* Persistent subtle breathing press-ring cue, softened while save acknowledgement shows */}
           {canShowPressCue && (
             <div
               aria-hidden="true"
               className={`pointer-events-none absolute inset-0 z-20 transition-opacity duration-650 ease-out ${
-                pressCueVisible ? 'opacity-100' : 'opacity-0'
+                pressCueVisible && saveNotice === 'none' ? 'opacity-100' : 'opacity-0'
               }`}
             >
               <span className="press-hint-ring absolute top-1/2 left-1/2 h-14 w-14 rounded-full border border-[#F2EBDD]/55" />
@@ -482,14 +583,20 @@ export function ExportModal({
           )}
         </div>
 
-        {/* Mobile-only quiet anchored instruction (60% opacity, callout disabled) */}
+        {/* Mobile-only quiet anchored instruction / gentle save acknowledgement */}
         {isMobile && (
           <p
-            className={`no-touch-callout pointer-events-none mt-3.5 text-center text-[11px] font-normal tracking-[0.1em] text-[#F2EBDD]/60 transition-opacity duration-200 ease-out ${
+            role="status"
+            aria-live="polite"
+            className={`no-touch-callout pointer-events-none mt-3.5 text-center text-[11px] font-normal tracking-[0.1em] transition-all duration-300 ease-out ${
               chromeVisible ? 'opacity-100' : 'opacity-0'
-            }`}
+            } ${saveNotice !== 'none' ? 'text-[#F2EBDD]/84' : 'text-[#F2EBDD]/60'}`}
           >
-            ↑ 长按上方图片保存至相册
+            {saveNotice === 'longpress'
+              ? '✓ 如已保存，可前往相册设为壁纸'
+              : saveNotice === 'download'
+                ? '✓ 已发起下载，请查看相册或下载项'
+                : '↑ 长按上方图片保存至相册'}
           </p>
         )}
       </div>
