@@ -34,6 +34,7 @@ interface ExportModalProps {
 const MOBILE_BREAKPOINT_QUERY = '(max-width: 767px)';
 const ENTER_FLIP_DURATION_MS = 450;
 const EXIT_FLIP_DURATION_MS = 320;
+const PRESS_CUE_DELAY_MS = 650;
 const FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
 const REDUCED_FADE_MS = 200;
 
@@ -92,6 +93,7 @@ export function ExportModal({
   const [isMobile, setIsMobile] = useState<boolean>(getIsMobileLayout);
   const [decodedReady, setDecodedReady] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(false);
+  const [pressCueVisible, setPressCueVisible] = useState(false);
   const [slotBaseWidth, setSlotBaseWidth] = useState<number>(0);
 
   const slotRef = useRef<HTMLDivElement | null>(null);
@@ -206,6 +208,7 @@ export function ExportModal({
     if (stage !== 'exiting' || hasPlayedExitRef.current) return;
     hasPlayedExitRef.current = true;
     setChromeVisible(false);
+    setPressCueVisible(false);
 
     const slot = slotRef.current;
     const overlay = overlayOpacityRef.current;
@@ -312,7 +315,17 @@ export function ExportModal({
     };
   }, [dataUrl, onDecodeError, onDecodedReady]);
 
-  const showPressCue = isMobile && stage === 'open' && decodedReady;
+  const canShowPressCue = isMobile && stage === 'open' && decodedReady;
+  useEffect(() => {
+    if (!canShowPressCue) {
+      setPressCueVisible(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPressCueVisible(true);
+    }, PRESS_CUE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [canShowPressCue]);
 
   // Keyboard Escape only closes when fully open
   useEffect(() => {
@@ -451,15 +464,17 @@ export function ExportModal({
           {/* 3-ring breathing loader shown ONLY if generation + decode exceeds 300ms */}
           {showSlowLoader && !decodedReady && (
             <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/24">
-              <ArtzooomLoader hidden={false} />
+              <ArtzooomLoader visible />
             </div>
           )}
 
-          {/* Persistent subtle breathing press-ring cue inviting mobile thumb onto finished JPEG center */}
-          {showPressCue && (
+          {/* Persistent subtle breathing press-ring cue, delayed slightly and faded in gently */}
+          {canShowPressCue && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-20"
+              className={`pointer-events-none absolute inset-0 z-20 transition-opacity duration-650 ease-out ${
+                pressCueVisible ? 'opacity-100' : 'opacity-0'
+              }`}
             >
               <span className="press-hint-ring absolute top-1/2 left-1/2 h-14 w-14 rounded-full border border-[#F2EBDD]/55" />
               <span className="press-hint-dot absolute top-1/2 left-1/2 h-7 w-7 rounded-full bg-[#F2EBDD]/16" />

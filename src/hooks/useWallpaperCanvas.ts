@@ -535,6 +535,30 @@ export function useWallpaperCanvas({
     triggerMaxHint,
   ]);
 
+  // Atomically sync transform & metrics to a newly promoted artwork's cover state
+  const syncTransformImmediate = useCallback(
+    (natW: number, natH: number) => {
+      stopAnimation();
+      pointersRef.current.clear();
+      gestureRef.current.mode = 'none';
+      setIsInteracting(false);
+      if (wheelTimerRef.current !== null) {
+        window.clearTimeout(wheelTimerRef.current);
+        wheelTimerRef.current = null;
+      }
+      const el = frameRef.current;
+      const rect = el?.getBoundingClientRect();
+      const fw = rect && rect.width > 0 ? rect.width : frameSize.width;
+      const fh = rect && rect.height > 0 ? rect.height : frameSize.height;
+      const m = computeCanvasMetrics(fw, fh, natW, natH);
+      metricsRef.current = m;
+      const initial: TransformState = { scale: m.coverScale, x: 0, y: 0 };
+      rawStateRef.current = initial;
+      setVisualState(initial);
+    },
+    [frameSize.height, frameSize.width, setVisualState, stopAnimation],
+  );
+
   // Guaranteed clamped state for WYSIWYG export even if called mid-bounce
   const getCommittedExportState = useCallback(() => {
     const m = metricsRef.current;
@@ -567,5 +591,6 @@ export function useWallpaperCanvas({
       onPointerCancel: handlePointerRelease,
     },
     getCommittedExportState,
+    syncTransformImmediate,
   };
 }

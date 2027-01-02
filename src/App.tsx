@@ -14,7 +14,17 @@ import { LockScreenOverlay } from './components/LockScreenOverlay';
 import { ARTWORKS, type Artwork } from './data/artworks';
 import { useWallpaperCanvas } from './hooks/useWallpaperCanvas';
 import { createArtworkDeck, type DeckController } from './utils/artworkDeck';
-import { exportWallpaperDataUrl, type TransformState } from './utils/canvasMath';
+import {
+  computeCanvasMetrics,
+  exportWallpaperDataUrl,
+  type TransformState,
+} from './utils/canvasMath';
+import {
+  decodeDomImageElement,
+  getDecodedImage,
+  loadAndDecodeImage,
+  preloadAndDecodeNeighborhood,
+} from './utils/imageCache';
 import {
   DEFAULT_SCRIM_PEAK_ALPHA,
   ensureLabelFontsLoaded,
@@ -25,6 +35,41 @@ import {
 const ARTWORK_IDS = ARTWORKS.map((art) => art.id);
 const ARTWORK_BY_ID = new Map<string, Artwork>(ARTWORKS.map((art) => [art.id, art]));
 const SHOW_LABEL_STORAGE_KEY = 'artzooom_show_label_v1';
+
+const CROSSFADE_DURATION_MS = 450;
+const LOADER_DELAY_MS = 300;
+const LOADER_MIN_VISIBLE_MS = 600;
+const INITIAL_BG_COLOR = '#141518';
+const VIGNETTE_GRADIENT =
+  'radial-gradient(circle at 50% 44%, rgba(255,255,255,0.06) 0%, rgba(0,0,0,0.0) 42%, rgba(0,0,0,0.34) 100%)';
+
+type SlotIndex = 0 | 1;
+type SwitchPhase = 'idle' | 'loading' | 'transitioning';
+
+interface HistoryState {
+  history: string[];
+  position: number;
+}
+
+interface SlotContent {
+  artwork: Artwork | null;
+  src: string;
+  naturalWidth: number;
+  naturalHeight: number;
+  scrimPeakAlpha: number;
+}
+
+interface BgLayerState {
+  color: string;
+  opacity: number;
+  transition: string;
+  zIndex: number;
+}
+
+interface FailedSwitchState {
+  artwork: Artwork;
+  targetHistory: HistoryState;
+}
 
 function readStoredShowLabel(): boolean {
   try {
@@ -46,28 +91,21 @@ function writeStoredShowLabel(value: boolean): void {
   }
 }
 
-interface ImageLoadState {
-  id: string;
-  loaded: boolean;
-  error: boolean;
-  naturalWidth: number;
-  naturalHeight: number;
-}
+const EMPTY_SLOT: SlotContent = {
+  artwork: null,
+  src: '',
+  naturalWidth: 0,
+  naturalHeight: 0,
+  scrimPeakAlpha: DEFAULT_SCRIM_PEAK_ALPHA,
+};
 
-interface OutgoingSnapshot {
-  id: string;
-  imageUrl: string;
-  naturalWidth: number;
-  naturalHeight: number;
-  transform: TransformState;
+function otherSlot(slot: SlotIndex): SlotIndex {
+  return slot === 0 ? 1 : 0;
 }
 
 export default function App() {
   const deckRef = useRef<DeckController | null>(null);
-  const [historyState, setHistoryState] = useState<{
-    history: string[];
-    position: number;
-  }>(() => {
+  const [historyState, setHistoryState] = useState<HistoryState>(() => {
     const deck = createArtworkDeck(ARTWORK_IDS);
     deckRef.current = deck;
     const firstId = deck.draw();
@@ -76,9 +114,50 @@ export default function App() {
       position: 0,
     };
   });
+
+  // Two permanent, non-remounted artwork slots (never swap src on a visible <img>)
+  const [slots, setSlots] = useState<[SlotContent, SlotContent]>([
+    EMPTY_SLOT,
+    EMPTY_SLOT,
+  ]);
+  const [activeSlot, setActiveSlot] = useState<SlotIndex>(0);
+  const [incomingSlot, setIncomingSlot] = useState<SlotIndex | null>(null);
+  const [switchPhase, setSwitchPhase] = useState<SwitchPhase>('idle');
+  const [loaderVisible, setLoaderVisible] = useState(false);
+  const [failedSwitch, setFailedSwitch] = useState<FailedSwitchState | null>(null);
+
+  // Dual background layers so solid color + CSS radial gradient crossfade together seamlessly
+  const [bgLayers, setBgLayers] = useState<[BgLayerState, BgLayerState]>([
+    { color: INITIAL_BG_COLOR, opacity: 1, transition: 'none', zIndex: 0 },
+    { color: INITIAL_BG_COLOR, opacity: 0, transition: 'none', zIndex: 1 },
+  ]);
+  const [activeBgLayer, setActiveBgLayer] = useState<SlotIndex>(0);
+
+  // Visual presentation state for the two permanent image slots & their synced labels
+  const [slotVisuals, setSlotVisuals] = useState<
+    [
+      {
+        opacity: number;
+        transition: string;
+        zIndex: number;
+        filter: string;
+        frozenTransform: TransformState | null;
+      },
+      {
+        opacity: number;
+        transition: string;
+        zIndex: number;
+        filter: string;
+        frozenTransform: TransformState | null;
+      },
+    ]
+  >([
+    { opacity: 0, transition: 'none', zIndex: 4, filter: 'brightness(1)', frozenTransform: null },
+    { opacity: 0, transition: 'none', zIndex: 5, filter: 'brightness(1)', frozenTransform: null },
+  ]);
+
   const [showTime, setShowTime] = useState(true);
   const [showLabel, setShowLabel] = useState<boolean>(readStoredShowLabel);
-  const [scrimPeakAlpha, setScrimPeakAlpha] = useState<number>(DEFAULT_SCRIM_PEAK_ALPHA);
   const [showMaxHint, setShowMaxHint] = useState(false);
   const [exportStage, setExportStage] = useState<'idle' | ExportStage>('idle');
   const [exportSession, setExportSession] = useState<{
@@ -90,82 +169,69 @@ export default function App() {
   const [showExportLoader, setShowExportLoader] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [showArtistModal, setShowArtistModal] = useState(false);
-  const [reloadNonce, setReloadNonce] = useState(0);
-  const [showLoader, setShowLoader] = useState(false);
-  const [outgoingSnapshot, setOutgoingSnapshot] = useState<OutgoingSnapshot | null>(null);
 
-  const imgRef = useRef<HTMLImageElement | null>(null);
-  const preloadedUrlsRef = useRef<Set<string>>(new Set());
-  const maxHintTimerRef = useRef<number | null>(null);
+  // Permanent DOM refs for both artwork <img> elements (never keyed/remounted)
+  const slot0ImgRef = useRef<HTMLImageElement | null>(null);
+  const slot1ImgRef = useRef<HTMLImageElement | null>(null);
+  const activeSlotRef = useRef<SlotIndex>(0);
+  activeSlotRef.current = activeSlot;
+  const activeBgLayerRef = useRef<SlotIndex>(0);
+  activeBgLayerRef.current = activeBgLayer;
+  const slotsRef = useRef<[SlotContent, SlotContent]>(slots);
+  slotsRef.current = slots;
+  const switchPhaseRef = useRef<SwitchPhase>('idle');
+  switchPhaseRef.current = switchPhase;
+  const historyRef = useRef<HistoryState>(historyState);
+  historyRef.current = historyState;
+  const showLabelRef = useRef(showLabel);
+  showLabelRef.current = showLabel;
+
+  const switchRunIdRef = useRef<number>(0);
   const loaderDelayTimerRef = useRef<number | null>(null);
-  const loaderHideTimerRef = useRef<number | null>(null);
-  const clearSnapshotTimerRef = useRef<number | null>(null);
+  const loaderMinTimerRef = useRef<number | null>(null);
+  const loaderShownAtRef = useRef<number>(0);
+  const loaderVisibleRef = useRef<boolean>(false);
+  loaderVisibleRef.current = loaderVisible;
+  const transitionTimerRef = useRef<number | null>(null);
+  const rafStartRef = useRef<number | null>(null);
+  const maxHintTimerRef = useRef<number | null>(null);
   const exportLoaderTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const exportRunIdRef = useRef<number>(0);
   const exportStageRef = useRef<'idle' | ExportStage>('idle');
   exportStageRef.current = exportStage;
-  const loaderShownAtRef = useRef<number>(0);
+  const initialStartedRef = useRef(false);
 
-  const clearLoaderTimers = useCallback(() => {
-    if (loaderDelayTimerRef.current !== null) {
-      window.clearTimeout(loaderDelayTimerRef.current);
-      loaderDelayTimerRef.current = null;
-    }
-    if (loaderHideTimerRef.current !== null) {
-      window.clearTimeout(loaderHideTimerRef.current);
-      loaderHideTimerRef.current = null;
-    }
-  }, []);
-
-  const scheduleLoaderHide = useCallback(() => {
-    if (loaderDelayTimerRef.current !== null) {
-      window.clearTimeout(loaderDelayTimerRef.current);
-      loaderDelayTimerRef.current = null;
-    }
-    if (loaderHideTimerRef.current !== null) {
-      window.clearTimeout(loaderHideTimerRef.current);
-      loaderHideTimerRef.current = null;
-    }
-    const shownAt = loaderShownAtRef.current;
-    const wait = shownAt ? Math.max(0, 600 - (performance.now() - shownAt)) : 0;
-    if (wait === 0) {
-      loaderShownAtRef.current = 0;
-      setShowLoader(false);
-    } else {
-      loaderHideTimerRef.current = window.setTimeout(() => {
-        loaderHideTimerRef.current = null;
-        loaderShownAtRef.current = 0;
-        setShowLoader(false);
-      }, wait);
-    }
-  }, []);
-
-  const activeId = historyState.history[historyState.position] ?? null;
-  const activeArtwork = activeId ? ARTWORK_BY_ID.get(activeId) ?? null : null;
+  const displayedSlot = slots[activeSlot];
+  const displayedArtwork = displayedSlot.artwork;
   const isEndCard = false;
-  const activeThemeColor = activeArtwork ? activeArtwork.themeColor : '#18181A';
+  const activeThemeColor =
+    incomingSlot !== null && slots[incomingSlot].artwork
+      ? slots[incomingSlot].artwork!.themeColor
+      : displayedArtwork?.themeColor ?? INITIAL_BG_COLOR;
 
-  const [imageState, setImageState] = useState<ImageLoadState>({
-    id: activeId ?? '',
-    loaded: false,
-    error: false,
-    naturalWidth: 0,
-    naturalHeight: 0,
-  });
+  const getSlotImgEl = useCallback((slot: SlotIndex): HTMLImageElement | null => {
+    return slot === 0 ? slot0ImgRef.current : slot1ImgRef.current;
+  }, []);
 
-  const currentImgReady =
-    activeArtwork !== null &&
-    imageState.id === activeArtwork.id &&
-    imageState.loaded &&
-    imageState.naturalWidth > 0;
-
-  const currentImgError =
-    activeArtwork !== null &&
-    imageState.id === activeArtwork.id &&
-    imageState.error;
-
-  const isArtworkVisible = currentImgReady && !showLoader;
+  const clearSwitchTimers = useCallback(() => {
+    if (loaderDelayTimerRef.current !== null) {
+      window.clearTimeout(loaderDelayTimerRef.current);
+      loaderDelayTimerRef.current = null;
+    }
+    if (loaderMinTimerRef.current !== null) {
+      window.clearTimeout(loaderMinTimerRef.current);
+      loaderMinTimerRef.current = null;
+    }
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
+    }
+    if (rafStartRef.current !== null) {
+      window.cancelAnimationFrame(rafStartRef.current);
+      rafStartRef.current = null;
+    }
+  }, []);
 
   const handleReachMaxScale = useCallback(() => {
     setShowMaxHint(true);
@@ -177,24 +243,6 @@ export default function App() {
       maxHintTimerRef.current = null;
     }, 1800);
   }, []);
-
-  useEffect(() => {
-    return () => {
-      if (maxHintTimerRef.current !== null) {
-        window.clearTimeout(maxHintTimerRef.current);
-      }
-      if (clearSnapshotTimerRef.current !== null) {
-        window.clearTimeout(clearSnapshotTimerRef.current);
-      }
-      if (exportLoaderTimerRef.current !== null) {
-        window.clearTimeout(exportLoaderTimerRef.current);
-      }
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-      }
-      clearLoaderTimers();
-    };
-  }, [clearLoaderTimers]);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -221,122 +269,468 @@ export default function App() {
     isInteracting,
     handlers,
     getCommittedExportState,
+    syncTransformImmediate,
   } = useWallpaperCanvas({
-    artworkKey: activeArtwork ? `${activeArtwork.id}-${reloadNonce}` : 'end-card',
-    naturalWidth: currentImgReady ? imageState.naturalWidth : 0,
-    naturalHeight: currentImgReady ? imageState.naturalHeight : 0,
+    artworkKey: displayedArtwork?.id ?? 'initial-placeholder',
+    naturalWidth: displayedSlot.artwork ? displayedSlot.naturalWidth : 0,
+    naturalHeight: displayedSlot.artwork ? displayedSlot.naturalHeight : 0,
     onReachMaxScale: handleReachMaxScale,
   });
 
-  // Track the latest loaded painting & transform in refs so switching captures an exact snapshot
-  const lastReadyRef = useRef<OutgoingSnapshot | null>(null);
-  useEffect(() => {
-    if (activeArtwork && currentImgReady) {
-      lastReadyRef.current = {
-        id: activeArtwork.id,
-        imageUrl: activeArtwork.imageUrl,
-        naturalWidth: imageState.naturalWidth,
-        naturalHeight: imageState.naturalHeight,
-        transform,
-      };
-    }
-  }, [
-    activeArtwork,
-    currentImgReady,
-    imageState.naturalHeight,
-    imageState.naturalWidth,
-    transform,
-  ]);
+  // Preload & decode prev 1–2 and next 1–2 artworks silently into bounded LRU cache
+  const preloadNeighbors = useCallback((state: HistoryState) => {
+    const urls: string[] = [];
+    const pushById = (id: string | undefined | null) => {
+      if (!id) return;
+      const art = ARTWORK_BY_ID.get(id);
+      if (art) urls.push(art.imageUrl);
+    };
 
-  const captureOutgoingBeforeSwitch = useCallback(() => {
-    if (clearSnapshotTimerRef.current !== null) {
-      window.clearTimeout(clearSnapshotTimerRef.current);
-      clearSnapshotTimerRef.current = null;
+    // Immediate next first for fastest forward browsing
+    const nextHistoryIds = state.history.slice(state.position + 1, state.position + 3);
+    if (nextHistoryIds.length > 0) {
+      nextHistoryIds.forEach(pushById);
     }
-    if (lastReadyRef.current) {
-      setOutgoingSnapshot(lastReadyRef.current);
+    if (nextHistoryIds.length < 2 && deckRef.current) {
+      deckRef.current.peekQueue(2 - nextHistoryIds.length).forEach(pushById);
     }
+    // Previous 1–2
+    if (state.position >= 1) pushById(state.history[state.position - 1]);
+    if (state.position >= 2) pushById(state.history[state.position - 2]);
+
+    preloadAndDecodeNeighborhood(urls);
   }, []);
 
-  // Once the incoming artwork becomes visible, fade out and release the blurred outgoing snapshot
+  // Core double-buffered artwork switch controller
+  const performSwitch = useCallback(
+    async (targetArtwork: Artwork, targetHistory: HistoryState) => {
+      // Rule 7: Strictly ignore new switch actions while a crossfade transition is active
+      if (switchPhaseRef.current === 'transitioning') return;
+
+      const currentActiveSlot = activeSlotRef.current;
+      const currentActiveArt = slotsRef.current[currentActiveSlot].artwork;
+      const hasCurrentImage = currentActiveArt !== null;
+
+      // Cancel any in-flight loading request and clear all timers (Loader Rule 5)
+      const runId = ++switchRunIdRef.current;
+      clearSwitchTimers();
+      loaderShownAtRef.current = 0;
+      setFailedSwitch(null);
+      setShowMaxHint(false);
+
+      const targetSlot: SlotIndex = hasCurrentImage ? otherSlot(currentActiveSlot) : 0;
+      const targetBgSlot: SlotIndex = hasCurrentImage
+        ? otherSlot(activeBgLayerRef.current)
+        : 0;
+
+      // Fast path check: if already decoded in memory cache, skip loading indicator completely
+      const cached = getDecodedImage(targetArtwork.imageUrl);
+      if (!cached) {
+        setSwitchPhase('loading');
+        // Loader Rule 1: Only fade in the 3-ring loader after waiting > 300ms
+        loaderDelayTimerRef.current = window.setTimeout(() => {
+          loaderDelayTimerRef.current = null;
+          if (switchRunIdRef.current !== runId) return;
+          loaderShownAtRef.current = performance.now();
+          setLoaderVisible(true);
+          // Loader Rule 3: Keep old image sharp at opacity 1 and dim smoothly to 70% brightness
+          if (hasCurrentImage) {
+            setSlotVisuals((prev) => {
+              const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+              next[currentActiveSlot] = {
+                ...next[currentActiveSlot],
+                filter: 'brightness(0.7)',
+                transition: 'filter 200ms ease-out',
+              };
+              return next;
+            });
+          }
+        }, LOADER_DELAY_MS);
+      } else {
+        setLoaderVisible(false);
+        setSwitchPhase('loading');
+      }
+
+      // Stage new image URL strictly into the hidden inactive slot (never mutate visible src)
+      setSlots((prev) => {
+        const next: [SlotContent, SlotContent] = [{ ...prev[0] }, { ...prev[1] }];
+        next[targetSlot] = {
+          artwork: null,
+          src: targetArtwork.imageUrl,
+          naturalWidth: cached?.naturalWidth ?? 0,
+          naturalHeight: cached?.naturalHeight ?? 0,
+          scrimPeakAlpha: DEFAULT_SCRIM_PEAK_ALPHA,
+        };
+        return next;
+      });
+      setSlotVisuals((prev) => {
+        const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+        next[targetSlot] = {
+          opacity: 0,
+          transition: 'none',
+          zIndex: hasCurrentImage ? 3 : 5,
+          filter: 'brightness(1)',
+          frozenTransform: null,
+        };
+        return next;
+      });
+
+      try {
+        // Wait for cache decode (downloads once, keeps HTMLImageElement warm in memory)
+        const decoded = await loadAndDecodeImage(targetArtwork.imageUrl);
+        if (switchRunIdRef.current !== runId) return;
+
+        // Wait one animation frame so React commits targetSlot.src onto the hidden <img>
+        await new Promise<void>((resolve) => {
+          rafStartRef.current = window.requestAnimationFrame(() => {
+            rafStartRef.current = null;
+            resolve();
+          });
+        });
+        if (switchRunIdRef.current !== runId) return;
+
+        // Ensure the actual hidden DOM <img> node is fully GPU-decoded before frame 0 of fade-in
+        const hiddenImgEl = getSlotImgEl(targetSlot);
+        if (hiddenImgEl) {
+          if (hiddenImgEl.getAttribute('src') !== targetArtwork.imageUrl) {
+            hiddenImgEl.src = targetArtwork.imageUrl;
+          }
+          await decodeDomImageElement(hiddenImgEl);
+        }
+        if (switchRunIdRef.current !== runId) return;
+
+        // Cancel pending 300ms delay timer if image finished quickly
+        if (loaderDelayTimerRef.current !== null) {
+          window.clearTimeout(loaderDelayTimerRef.current);
+          loaderDelayTimerRef.current = null;
+        }
+
+        // Loader Rule 2: Once visible, keep the 3-ring loader shown for at least 600ms
+        const shownAt = loaderShownAtRef.current;
+        if (shownAt > 0 && loaderVisibleRef.current) {
+          const remaining = Math.max(
+            0,
+            LOADER_MIN_VISIBLE_MS - (performance.now() - shownAt),
+          );
+          if (remaining > 0) {
+            await new Promise<void>((resolve) => {
+              loaderMinTimerRef.current = window.setTimeout(() => {
+                loaderMinTimerRef.current = null;
+                resolve();
+              }, remaining);
+            });
+            if (switchRunIdRef.current !== runId) return;
+          }
+        }
+
+        // Prepare exact cover transform and dynamic scrim alpha on frame 0
+        const frameRect = frameRef.current?.getBoundingClientRect();
+        const fw = frameRect && frameRect.width > 0 ? frameRect.width : 390;
+        const fh = frameRect && frameRect.height > 0 ? frameRect.height : 845;
+        const incomingMetrics = computeCanvasMetrics(
+          fw,
+          fh,
+          decoded.naturalWidth,
+          decoded.naturalHeight,
+        );
+        const incomingSettledTransform: TransformState = {
+          scale: incomingMetrics.coverScale,
+          x: 0,
+          y: 0,
+        };
+        const reducedMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        const incomingStartTransform: TransformState = {
+          scale: incomingMetrics.coverScale * (reducedMotion ? 1 : 1.02),
+          x: 0,
+          y: 0,
+        };
+
+        const incomingScrimAlpha =
+          showLabelRef.current && hiddenImgEl
+            ? measureScrimAlpha(hiddenImgEl, incomingMetrics, incomingSettledTransform)
+            : DEFAULT_SCRIM_PEAK_ALPHA;
+
+        // Freeze old image at its exact current crop state while keeping opacity 1
+        const oldCommitted = hasCurrentImage
+          ? getCommittedExportState().state
+          : null;
+        const oldFilterAtStart =
+          loaderVisibleRef.current && hasCurrentImage
+            ? 'brightness(0.7)'
+            : 'brightness(1)';
+
+        // Prime Frame 0 (transition: none, incoming opacity: 0, scale: 1.02)
+        setSwitchPhase('transitioning');
+        setIncomingSlot(targetSlot);
+        setHistoryState(targetHistory);
+
+        setSlots((prev) => {
+          const next: [SlotContent, SlotContent] = [{ ...prev[0] }, { ...prev[1] }];
+          next[targetSlot] = {
+            artwork: targetArtwork,
+            src: targetArtwork.imageUrl,
+            naturalWidth: decoded.naturalWidth,
+            naturalHeight: decoded.naturalHeight,
+            scrimPeakAlpha: incomingScrimAlpha,
+          };
+          return next;
+        });
+
+        setSlotVisuals((prev) => {
+          const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+          if (hasCurrentImage) {
+            next[currentActiveSlot] = {
+              opacity: 1,
+              transition: 'none',
+              zIndex: 4,
+              filter: oldFilterAtStart,
+              frozenTransform: oldCommitted,
+            };
+          }
+          next[targetSlot] = {
+            opacity: 0,
+            transition: 'none',
+            zIndex: 5,
+            filter: 'brightness(1)',
+            frozenTransform: incomingStartTransform,
+          };
+          return next;
+        });
+
+        // Prime dual background layer (solid themeColor + radial vignette) at opacity 0
+        setBgLayers((prev) => {
+          const next: [BgLayerState, BgLayerState] = [{ ...prev[0] }, { ...prev[1] }];
+          if (hasCurrentImage) {
+            next[activeBgLayerRef.current] = {
+              ...next[activeBgLayerRef.current],
+              opacity: 1,
+              transition: 'none',
+              zIndex: 0,
+            };
+          } else {
+            next[otherSlot(targetBgSlot)] = {
+              color: INITIAL_BG_COLOR,
+              opacity: 1,
+              transition: 'none',
+              zIndex: 0,
+            };
+          }
+          next[targetBgSlot] = {
+            color: targetArtwork.themeColor,
+            opacity: 0,
+            transition: 'none',
+            zIndex: 1,
+          };
+          return next;
+        });
+
+        // Guarantee Frame 0 is painted before starting synchronized 450ms ease-in-out crossfade
+        rafStartRef.current = window.requestAnimationFrame(() => {
+          rafStartRef.current = window.requestAnimationFrame(() => {
+            rafStartRef.current = null;
+            if (switchRunIdRef.current !== runId) return;
+
+            const incomingEl = getSlotImgEl(targetSlot);
+            if (incomingEl) void incomingEl.getBoundingClientRect();
+
+            // Loader Rule 4: Fade out 3-ring loader simultaneously with incoming image fade-in
+            loaderShownAtRef.current = 0;
+            setLoaderVisible(false);
+
+            const easeSpec = `opacity ${CROSSFADE_DURATION_MS}ms ease-in-out, transform ${CROSSFADE_DURATION_MS}ms ease-in-out`;
+            setSlotVisuals((prev) => {
+              const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+              next[targetSlot] = {
+                opacity: 1,
+                transition: easeSpec,
+                zIndex: 5,
+                filter: 'brightness(1)',
+                frozenTransform: incomingSettledTransform,
+              };
+              return next;
+            });
+
+            setBgLayers((prev) => {
+              const next: [BgLayerState, BgLayerState] = [{ ...prev[0] }, { ...prev[1] }];
+              next[targetBgSlot] = {
+                ...next[targetBgSlot],
+                opacity: 1,
+                transition: `opacity ${CROSSFADE_DURATION_MS}ms ease-in-out`,
+                zIndex: 1,
+              };
+              return next;
+            });
+
+            // Sync browser theme-color meta with the arriving artwork
+            const meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute('content', targetArtwork.themeColor);
+            document.documentElement.style.backgroundColor = targetArtwork.themeColor;
+            document.body.style.backgroundColor = targetArtwork.themeColor;
+
+            // Rule 3: Only clear the old layer after the 450ms fade completes
+            transitionTimerRef.current = window.setTimeout(() => {
+              transitionTimerRef.current = null;
+              if (switchRunIdRef.current !== runId) return;
+
+              syncTransformImmediate(decoded.naturalWidth, decoded.naturalHeight);
+              setActiveSlot(targetSlot);
+              setIncomingSlot(null);
+              setActiveBgLayer(targetBgSlot);
+
+              if (hasCurrentImage) {
+                setSlots((prev) => {
+                  const next: [SlotContent, SlotContent] = [{ ...prev[0] }, { ...prev[1] }];
+                  next[currentActiveSlot] = {
+                    ...next[currentActiveSlot],
+                    artwork: null,
+                  };
+                  return next;
+                });
+                setSlotVisuals((prev) => {
+                  const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+                  next[currentActiveSlot] = {
+                    opacity: 0,
+                    transition: 'none',
+                    zIndex: 3,
+                    filter: 'brightness(1)',
+                    frozenTransform: null,
+                  };
+                  next[targetSlot] = {
+                    opacity: 1,
+                    transition: 'none',
+                    zIndex: 5,
+                    filter: 'brightness(1)',
+                    frozenTransform: null,
+                  };
+                  return next;
+                });
+              } else {
+                setSlotVisuals((prev) => {
+                  const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+                  next[targetSlot] = {
+                    opacity: 1,
+                    transition: 'none',
+                    zIndex: 5,
+                    filter: 'brightness(1)',
+                    frozenTransform: null,
+                  };
+                  return next;
+                });
+              }
+
+              setBgLayers((prev) => {
+                const next: [BgLayerState, BgLayerState] = [{ ...prev[0] }, { ...prev[1] }];
+                const oldBg = otherSlot(targetBgSlot);
+                next[oldBg] = { ...next[oldBg], opacity: 0, transition: 'none', zIndex: 0 };
+                next[targetBgSlot] = { ...next[targetBgSlot], opacity: 1, transition: 'none', zIndex: 1 };
+                return next;
+              });
+
+              setSwitchPhase('idle');
+              preloadNeighbors(targetHistory);
+            }, CROSSFADE_DURATION_MS + 20);
+          });
+        });
+      } catch {
+        if (switchRunIdRef.current !== runId) return;
+        // Loader Rule 6: Stop loader immediately, restore old image brightness, retain old image & show retry
+        clearSwitchTimers();
+        loaderShownAtRef.current = 0;
+        setLoaderVisible(false);
+        setIncomingSlot(null);
+        if (hasCurrentImage) {
+          setSlotVisuals((prev) => {
+            const next: typeof prev = [{ ...prev[0] }, { ...prev[1] }];
+            next[currentActiveSlot] = {
+              ...next[currentActiveSlot],
+              opacity: 1,
+              filter: 'brightness(1)',
+              transition: 'filter 200ms ease-out',
+            };
+            return next;
+          });
+        }
+        setFailedSwitch({ artwork: targetArtwork, targetHistory });
+        setSwitchPhase('idle');
+      }
+    },
+    [
+      clearSwitchTimers,
+      frameRef,
+      getCommittedExportState,
+      getSlotImgEl,
+      preloadNeighbors,
+      syncTransformImmediate,
+    ],
+  );
+
+  // Kick off initial artwork decode & fade-in once mounted
   useEffect(() => {
-    if (!isArtworkVisible || !outgoingSnapshot) return;
-    if (outgoingSnapshot.id === activeArtwork?.id) {
-      setOutgoingSnapshot(null);
-      return;
+    if (initialStartedRef.current) return;
+    initialStartedRef.current = true;
+    const firstId = historyRef.current.history[0];
+    const firstArt = firstId ? ARTWORK_BY_ID.get(firstId) ?? null : null;
+    if (firstArt) {
+      void performSwitch(firstArt, historyRef.current);
     }
-    if (clearSnapshotTimerRef.current !== null) {
-      window.clearTimeout(clearSnapshotTimerRef.current);
-    }
-    clearSnapshotTimerRef.current = window.setTimeout(() => {
-      clearSnapshotTimerRef.current = null;
-      setOutgoingSnapshot(null);
-    }, 560);
+  }, [performSwitch]);
+
+  // Cleanup all timers & cancel pending switches on unmount
+  useEffect(() => {
     return () => {
-      if (clearSnapshotTimerRef.current !== null) {
-        window.clearTimeout(clearSnapshotTimerRef.current);
-        clearSnapshotTimerRef.current = null;
+      switchRunIdRef.current += 1;
+      clearSwitchTimers();
+      if (maxHintTimerRef.current !== null) {
+        window.clearTimeout(maxHintTimerRef.current);
+      }
+      if (exportLoaderTimerRef.current !== null) {
+        window.clearTimeout(exportLoaderTimerRef.current);
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, [activeArtwork?.id, isArtworkVisible, outgoingSnapshot]);
+  }, [clearSwitchTimers]);
 
-  // Reset image load state and apply 300ms delayed loader / 600ms minimum display
+  // Dynamically re-measure scrim brightness when user pans/zooms or toggles label
   useEffect(() => {
-    setShowMaxHint(false);
-    clearLoaderTimers();
-    loaderShownAtRef.current = 0;
-    setShowLoader(false);
-
-    if (!activeArtwork) return;
-
-    // If cached image finishes synchronously before React attaches onLoad
-    const el = imgRef.current;
-    if (el && el.complete && el.naturalWidth > 0 && el.dataset.artworkId === activeArtwork.id) {
-      setImageState({
-        id: activeArtwork.id,
-        loaded: true,
-        error: false,
-        naturalWidth: el.naturalWidth,
-        naturalHeight: el.naturalHeight,
-      });
+    if (
+      switchPhase !== 'idle' ||
+      !displayedArtwork ||
+      isInteracting ||
+      !showLabel
+    ) {
       return;
     }
+    const imgEl = getSlotImgEl(activeSlot);
+    if (!imgEl || !imgEl.complete || imgEl.naturalWidth <= 0) return;
 
-    setImageState({
-      id: activeArtwork.id,
-      loaded: false,
-      error: false,
-      naturalWidth: 0,
-      naturalHeight: 0,
-    });
-
-    loaderDelayTimerRef.current = window.setTimeout(() => {
-      loaderDelayTimerRef.current = null;
-      loaderShownAtRef.current = performance.now();
-      setShowLoader(true);
-    }, 300);
-
-    return () => {
-      clearLoaderTimers();
-    };
-  }, [activeArtwork, clearLoaderTimers, reloadNonce]);
-
-  // Dynamically tune bottom gradient scrim alpha to the cropped region's actual brightness
-  useEffect(() => {
-    if (!currentImgReady || !imgRef.current || isInteracting || !showLabel) return;
     const rafId = window.requestAnimationFrame(() => {
-      if (!imgRef.current) return;
+      const el = getSlotImgEl(activeSlotRef.current);
+      if (!el) return;
       const { metrics, state } = getCommittedExportState();
-      const nextAlpha = measureScrimAlpha(imgRef.current, metrics, state);
-      setScrimPeakAlpha(nextAlpha);
+      const nextAlpha = measureScrimAlpha(el, metrics, state);
+      setSlots((prev) => {
+        const cur = prev[activeSlotRef.current];
+        if (!cur.artwork || Math.abs(cur.scrimPeakAlpha - nextAlpha) < 0.008) {
+          return prev;
+        }
+        const next: [SlotContent, SlotContent] = [{ ...prev[0] }, { ...prev[1] }];
+        next[activeSlotRef.current] = { ...cur, scrimPeakAlpha: nextAlpha };
+        return next;
+      });
     });
     return () => window.cancelAnimationFrame(rafId);
   }, [
-    activeArtwork?.id,
-    currentImgReady,
+    activeSlot,
+    displayedArtwork,
     getCommittedExportState,
+    getSlotImgEl,
     isInteracting,
     showLabel,
+    switchPhase,
     transform.scale,
     transform.x,
     transform.y,
@@ -350,72 +744,55 @@ export default function App() {
     });
   }, []);
 
-  // Sync browser chrome theme-color smoothly with current painting
-  useEffect(() => {
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', activeThemeColor);
-    }
-    document.documentElement.style.backgroundColor = activeThemeColor;
-    document.body.style.backgroundColor = activeThemeColor;
-  }, [activeThemeColor]);
-
-  // Silent background preloading of queue's first 2 cards and previous history card.
-  // Preloading never mutates the queue or marks cards as viewed.
-  useEffect(() => {
-    const upcomingIds = deckRef.current ? deckRef.current.peekQueue(2) : [];
-    const prevId =
-      historyState.position > 0 ? historyState.history[historyState.position - 1] : null;
-    const targetIds = prevId ? [prevId, ...upcomingIds] : upcomingIds;
-
-    targetIds.forEach((id) => {
-      const art = ARTWORK_BY_ID.get(id);
-      if (!art || preloadedUrlsRef.current.has(art.imageUrl)) return;
-      preloadedUrlsRef.current.add(art.imageUrl);
-      const preload = new Image();
-      preload.crossOrigin = 'anonymous';
-      preload.referrerPolicy = 'no-referrer';
-      preload.src = art.imageUrl;
-    });
-  }, [historyState]);
-
-  const historyRef = useRef(historyState);
-  historyRef.current = historyState;
-
   const goPrev = useCallback(() => {
     if (exportStageRef.current !== 'idle') return;
+    if (switchPhaseRef.current === 'transitioning') return;
     const current = historyRef.current;
     if (current.position === 0) return;
-    captureOutgoingBeforeSwitch();
-    setHistoryState({ ...current, position: current.position - 1 });
-  }, [captureOutgoingBeforeSwitch]);
+    const nextPos = current.position - 1;
+    const targetId = current.history[nextPos];
+    const targetArt = targetId ? ARTWORK_BY_ID.get(targetId) : null;
+    if (!targetArt) return;
+    void performSwitch(targetArt, { ...current, position: nextPos });
+  }, [performSwitch]);
 
   const goNext = useCallback(() => {
     if (exportStageRef.current !== 'idle') return;
+    if (switchPhaseRef.current === 'transitioning') return;
     const current = historyRef.current;
-    // If we stepped back in history, advance along existing history first.
     if (current.position < current.history.length - 1) {
-      captureOutgoingBeforeSwitch();
-      setHistoryState({ ...current, position: current.position + 1 });
+      const nextPos = current.position + 1;
+      const targetId = current.history[nextPos];
+      const targetArt = targetId ? ARTWORK_BY_ID.get(targetId) : null;
+      if (!targetArt) return;
+      void performSwitch(targetArt, { ...current, position: nextPos });
       return;
     }
-    // Only draw a fresh card from queue when advancing past the tail of history.
     const nextId = deckRef.current?.draw() ?? null;
     if (!nextId) return;
-    captureOutgoingBeforeSwitch();
-    setHistoryState({
+    const targetArt = ARTWORK_BY_ID.get(nextId);
+    if (!targetArt) return;
+    void performSwitch(targetArt, {
       history: [...current.history, nextId],
       position: current.history.length,
     });
-  }, [captureOutgoingBeforeSwitch]);
+  }, [performSwitch]);
 
   const goToFirst = useCallback(() => {
     if (exportStageRef.current !== 'idle') return;
+    if (switchPhaseRef.current === 'transitioning') return;
     const current = historyRef.current;
     if (current.position === 0) return;
-    captureOutgoingBeforeSwitch();
-    setHistoryState({ ...current, position: 0 });
-  }, [captureOutgoingBeforeSwitch]);
+    const targetId = current.history[0];
+    const targetArt = targetId ? ARTWORK_BY_ID.get(targetId) : null;
+    if (!targetArt) return;
+    void performSwitch(targetArt, { ...current, position: 0 });
+  }, [performSwitch]);
+
+  const handleRetryFailed = useCallback(() => {
+    if (!failedSwitch || switchPhaseRef.current === 'transitioning') return;
+    void performSwitch(failedSwitch.artwork, failedSwitch.targetHistory);
+  }, [failedSwitch, performSwitch]);
 
   // Desktop keyboard navigation
   useEffect(() => {
@@ -438,16 +815,20 @@ export default function App() {
   );
 
   const handleGenerateWallpaper = async () => {
+    const activeImgEl = getSlotImgEl(activeSlotRef.current);
+    const activeContent = slotsRef.current[activeSlotRef.current];
     if (
       exportStageRef.current !== 'idle' ||
-      !activeArtwork ||
-      !imgRef.current ||
+      switchPhaseRef.current !== 'idle' ||
+      !activeContent.artwork ||
+      !activeImgEl ||
       !frameRef.current ||
-      !currentImgReady
+      activeContent.naturalWidth <= 0
     ) {
       return;
     }
 
+    const artwork = activeContent.artwork;
     const runId = ++exportRunIdRef.current;
     const fromRect = frameRef.current.getBoundingClientRect();
     const { metrics, state } = getCommittedExportState();
@@ -456,16 +837,16 @@ export default function App() {
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     const currentScrimAlpha = showLabel
-      ? measureScrimAlpha(imgRef.current, metrics, state)
+      ? measureScrimAlpha(activeImgEl, metrics, state)
       : DEFAULT_SCRIM_PEAK_ALPHA;
 
     // Immediately launch FLIP transition + fade home chrome (200ms) while generating in parallel
     setExportSession({
-      artwork: activeArtwork,
+      artwork,
       crop: {
         fromRect,
-        naturalWidth: imageState.naturalWidth,
-        naturalHeight: imageState.naturalHeight,
+        naturalWidth: activeContent.naturalWidth,
+        naturalHeight: activeContent.naturalHeight,
         transform: state,
         showLabel,
         scrimPeakAlpha: currentScrimAlpha,
@@ -486,24 +867,24 @@ export default function App() {
 
     try {
       if (showLabel) {
-        await ensureLabelFontsLoaded(activeArtwork);
+        await ensureLabelFontsLoaded(artwork);
       }
 
       if (exportRunIdRef.current !== runId) return;
 
-      const img = imgRef.current;
-      if (!img) {
+      const currentImg = getSlotImgEl(activeSlotRef.current);
+      if (!currentImg) {
         handleExportFailure('画作未就绪，请重试');
         return;
       }
 
       const result = exportWallpaperDataUrl(
-        img,
+        currentImg,
         metrics,
         state,
         showLabel
           ? (ctx, w, h) =>
-              renderExhibitionLabel(ctx, activeArtwork, w, h, currentScrimAlpha)
+              renderExhibitionLabel(ctx, artwork, w, h, currentScrimAlpha)
           : undefined,
       );
 
@@ -553,31 +934,126 @@ export default function App() {
   }, [clearExportLoaderTimer]);
 
   const isExportOverlayOpen = exportStage !== 'idle' && exportSession !== null;
-  // Restore home controls immediately as soon as exit flight begins (no delayed pop-in after mock frame lands)
   const hideHomeChrome = exportStage === 'entering' || exportStage === 'open';
   const disableHomeInteractions = exportStage !== 'idle';
+  const isTransitioning = switchPhase === 'transitioning';
+  const isInitialError = !displayedArtwork && failedSwitch !== null;
+  const canGenerate =
+    displayedArtwork !== null &&
+    displayedSlot.naturalWidth > 0 &&
+    switchPhase === 'idle';
 
-  const showBlurredOutgoing =
-    outgoingSnapshot !== null && outgoingSnapshot.id !== activeArtwork?.id;
+  const renderArtworkSlot = (slotIdx: SlotIndex) => {
+    const content = slots[slotIdx];
+    const visual = slotVisuals[slotIdx];
+    const isActiveLive =
+      slotIdx === activeSlot &&
+      switchPhase !== 'transitioning' &&
+      visual.frozenTransform === null;
+    const tx = isActiveLive ? transform : visual.frozenTransform;
+    const hasDims = content.naturalWidth > 0 && content.naturalHeight > 0;
+    const imgRefProp = slotIdx === 0 ? slot0ImgRef : slot1ImgRef;
+
+    return (
+      <div
+        aria-hidden={slotIdx !== activeSlot && slotIdx !== incomingSlot}
+        className="pointer-events-none absolute inset-0 overflow-hidden"
+        style={{
+          zIndex: visual.zIndex,
+          opacity: visual.opacity,
+          transition: visual.transition,
+          willChange: 'opacity',
+        }}
+      >
+        <img
+          ref={imgRefProp}
+          src={content.src || undefined}
+          alt={
+            slotIdx === activeSlot && content.artwork
+              ? `${content.artwork.titleZh} — ${content.artwork.artist}, ${content.artwork.year}`
+              : ''
+          }
+          crossOrigin="anonymous"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          decoding="async"
+          className="pointer-events-none absolute top-1/2 left-1/2 max-w-none max-h-none select-none will-change-transform"
+          style={{
+            width: hasDims ? `${content.naturalWidth}px` : undefined,
+            height: hasDims ? `${content.naturalHeight}px` : undefined,
+            transform: tx
+              ? `translate3d(calc(-50% + ${tx.x}px), calc(-50% + ${tx.y}px), 0) scale(${tx.scale})`
+              : 'translate3d(-50%, -50%, 0) scale(1)',
+            transformOrigin: 'center center',
+            filter: visual.filter,
+            transition: isActiveLive
+              ? visual.transition
+              : visual.transition.includes('transform')
+                ? `transform ${CROSSFADE_DURATION_MS}ms ease-in-out, filter 200ms ease-out`
+                : 'filter 200ms ease-out',
+          }}
+        />
+      </div>
+    );
+  };
+
+  const renderLabelSlot = (slotIdx: SlotIndex) => {
+    const content = slots[slotIdx];
+    const visual = slotVisuals[slotIdx];
+    const isOutgoingLabel =
+      switchPhase === 'transitioning' &&
+      incomingSlot !== null &&
+      slotIdx !== incomingSlot;
+    const isLabelFading =
+      isOutgoingLabel || visual.transition.includes('opacity');
+    return (
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          zIndex: visual.zIndex + 2,
+          opacity: isOutgoingLabel ? 0 : visual.opacity,
+          transition: isLabelFading
+            ? `opacity ${CROSSFADE_DURATION_MS}ms ease-in-out`
+            : 'none',
+        }}
+      >
+        {content.artwork && (
+          <ExhibitionLabelCanvas
+            artwork={content.artwork}
+            visible={showLabel}
+            scrimPeakAlpha={content.scrimPeakAlpha}
+          />
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
-      className="relative flex h-[100dvh] w-full flex-col overflow-hidden text-[#F5F2EC] transition-colors duration-700 ease-out"
+      className="relative flex h-[100dvh] w-full flex-col overflow-hidden text-[#F5F2EC]"
       style={{
         backgroundColor: activeThemeColor,
         paddingTop: 'env(safe-area-inset-top)',
         paddingBottom: 'env(safe-area-inset-bottom)',
       }}
     >
-      {/* Subtle museum gallery wall vignette on desktop/wide screens */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0"
-        style={{
-          background:
-            'radial-gradient(circle at 50% 44%, rgba(255,255,255,0.06) 0%, rgba(0,0,0,0.0) 42%, rgba(0,0,0,0.34) 100%)',
-        }}
-      />
+      {/* Dual-layer full-bleed background so themeColor + CSS radial gradient crossfade synchronously */}
+      {bgLayers.map((layer, idx) => (
+        <div
+          key={idx}
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
+          style={{
+            zIndex: layer.zIndex,
+            opacity: layer.opacity,
+            transition: layer.transition,
+            backgroundColor: layer.color,
+            backgroundImage: VIGNETTE_GRADIENT,
+            willChange: 'opacity',
+          }}
+        />
+      ))}
 
       {/* Minimal Top Bar: BrandLogo stays visible even on wallpaper save preview */}
       <header
@@ -588,14 +1064,14 @@ export default function App() {
         <button
           type="button"
           onClick={goToFirst}
-          disabled={disableHomeInteractions}
+          disabled={disableHomeInteractions || isTransitioning}
           aria-label="回到第一幅作品"
           className="flex shrink-0 items-center transition-opacity hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/70 disabled:hover:opacity-100"
         >
           <BrandLogo className="h-[14px] w-auto sm:h-[19px]" />
         </button>
 
-        {/* Editorial single-dot micro-switches (no pill, no glass, no sliding track) */}
+        {/* Editorial single-dot micro-switches */}
         <div
           className={`flex shrink-0 items-center gap-4 transition-opacity duration-200 ease-out sm:gap-6 ${
             hideHomeChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
@@ -670,7 +1146,7 @@ export default function App() {
           <button
             type="button"
             onClick={goPrev}
-            disabled={historyState.position === 0 || disableHomeInteractions}
+            disabled={historyState.position === 0 || disableHomeInteractions || isTransitioning}
             aria-label="上一幅作品"
             className={`group inline-flex h-14 w-9 items-center justify-center text-[#F2EBDD]/60 transition-all duration-200 hover:text-[#F2EBDD] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 sm:h-16 sm:w-12 ${
               historyState.position === 0 ? 'pointer-events-none opacity-0' : 'opacity-100'
@@ -693,21 +1169,22 @@ export default function App() {
           </button>
         </div>
 
-        {/* Center Mock Phone Preview Frame (exact 9:19.5 aspect ratio) */}
+        {/* Center Mock Phone Preview Frame (exact 9:19.5 aspect ratio, dark placeholder on first open) */}
         <div className="relative flex h-full min-h-0 flex-1 items-center justify-center py-1">
           <div
             ref={frameRef}
-            className={`studio-canvas relative aspect-[9/19.5] w-[min(100%,calc(min(77dvh,800px)*9/19.5))] max-h-full overflow-hidden rounded-[26px] shadow-[0_30px_90px_-24px_rgba(0,0,0,0.62)] ring-1 ring-white/14 transition-colors duration-700 ease-out sm:rounded-[30px] ${
+            className={`studio-canvas relative aspect-[9/19.5] w-[min(100%,calc(min(77dvh,800px)*9/19.5))] max-h-full overflow-hidden rounded-[26px] bg-[#141518] shadow-[0_30px_90px_-24px_rgba(0,0,0,0.62)] ring-1 ring-white/14 sm:rounded-[30px] ${
               isExportOverlayOpen ? 'opacity-0' : 'opacity-100'
             } ${
-              isEndCard || disableHomeInteractions
+              isEndCard || disableHomeInteractions || isTransitioning
                 ? ''
                 : isInteracting
                   ? 'cursor-grabbing'
                   : 'cursor-grab'
             }`}
-            style={{ backgroundColor: activeThemeColor }}
-            {...(!isEndCard && !disableHomeInteractions ? handlers : {})}
+            {...(!isEndCard && !disableHomeInteractions && switchPhase === 'idle'
+              ? handlers
+              : {})}
           >
             {isEndCard ? (
               <EndCard
@@ -716,117 +1193,42 @@ export default function App() {
                 onOpenRequest={() => setShowArtistModal(true)}
               />
             ) : (
-              activeArtwork && (
-                <>
-                  {/* Blurred outgoing artwork layer so switching never flashes a flat solid rectangle */}
-                  {showBlurredOutgoing && (
-                    <div
-                      aria-hidden="true"
-                      className={`prev-backdrop-blur pointer-events-none absolute inset-0 z-0 overflow-hidden ${
-                        isArtworkVisible ? 'opacity-0' : 'opacity-100'
-                      }`}
+              <>
+                {/* Permanent double-buffered artwork layers (no dynamic key remounts) */}
+                {renderArtworkSlot(0)}
+                {renderArtworkSlot(1)}
+
+                {/* Synced 1:1 exhibition label layers (crossfade cleanly without scaling) */}
+                {renderLabelSlot(0)}
+                {renderLabelSlot(1)}
+
+                {/* 3-ring loading indicator (300ms delay, 200ms fade, 600ms min duration) */}
+                <ArtzooomLoader visible={loaderVisible} />
+
+                {/* Initial open error on dark placeholder */}
+                {isInitialError && !loaderVisible && (
+                  <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3.5 px-6 text-center">
+                    <p className="text-[13px] tracking-[0.06em] text-[#F2EBDD]/82">
+                      该画作暂未加载成功
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleRetryFailed}
+                      className="hairline-capsule-subtle inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-4 text-[11px] tracking-[0.1em] active:scale-[0.97]"
                     >
-                      <img
-                        src={outgoingSnapshot.imageUrl}
-                        alt=""
-                        crossOrigin="anonymous"
-                        referrerPolicy="no-referrer"
-                        draggable={false}
-                        className="absolute top-1/2 left-1/2 max-w-none max-h-none select-none"
-                        style={{
-                          width: `${outgoingSnapshot.naturalWidth}px`,
-                          height: `${outgoingSnapshot.naturalHeight}px`,
-                          transform: `translate3d(calc(-50% + ${outgoingSnapshot.transform.x}px), calc(-50% + ${outgoingSnapshot.transform.y}px), 0) scale(${outgoingSnapshot.transform.scale})`,
-                          transformOrigin: 'center center',
-                        }}
-                      />
-                      <div className="absolute inset-0 bg-black/14" />
-                    </div>
-                  )}
+                      <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.4} aria-hidden="true" />
+                      <span>重新加载</span>
+                    </button>
+                  </div>
+                )}
 
-                  {/* Loading indicator (300ms delay, 600ms min duration, pure SVG animation) */}
-                  <ArtzooomLoader hidden={!showLoader} />
-
-                  {/* Load error graceful recovery */}
-                  {currentImgError && !showLoader && (
-                    <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3.5 px-6 text-center">
-                      <p className="text-[13px] tracking-[0.06em] text-[#F2EBDD]/82">
-                        该画作暂未加载成功
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setReloadNonce((n) => n + 1)}
-                        className="hairline-capsule-subtle inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-4 text-[11px] tracking-[0.1em] active:scale-[0.97]"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.4} aria-hidden="true" />
-                        <span>重新加载</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Interactive Artwork Layer */}
-                  <img
-                    key={`${activeArtwork.id}-${reloadNonce}`}
-                    ref={imgRef}
-                    data-artwork-id={activeArtwork.id}
-                    src={activeArtwork.imageUrl}
-                    alt={`${activeArtwork.titleZh} — ${activeArtwork.artist}, ${activeArtwork.year}`}
-                    crossOrigin="anonymous"
-                    referrerPolicy="no-referrer"
-                    draggable={false}
-                    onLoad={(e) => {
-                      const img = e.currentTarget;
-                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                        scheduleLoaderHide();
-                        setImageState({
-                          id: activeArtwork.id,
-                          loaded: true,
-                          error: false,
-                          naturalWidth: img.naturalWidth,
-                          naturalHeight: img.naturalHeight,
-                        });
-                      }
-                    }}
-                    onError={() => {
-                      scheduleLoaderHide();
-                      setImageState({
-                        id: activeArtwork.id,
-                        loaded: false,
-                        error: true,
-                        naturalWidth: 0,
-                        naturalHeight: 0,
-                      });
-                    }}
-                    className={`pointer-events-none absolute top-1/2 left-1/2 z-[5] max-w-none max-h-none select-none will-change-transform transition-opacity duration-500 ${
-                      isArtworkVisible ? 'opacity-100' : 'opacity-0'
-                    }`}
-                    style={
-                      currentImgReady
-                        ? {
-                            width: `${imageState.naturalWidth}px`,
-                            height: `${imageState.naturalHeight}px`,
-                            transform: `translate3d(calc(-50% + ${transform.x}px), calc(-50% + ${transform.y}px), 0) scale(${transform.scale})`,
-                            transformOrigin: 'center center',
-                          }
-                        : undefined
-                    }
-                  />
-
-                  {/* WYSIWYG Exhibition Label Canvas Overlay (matches exported JPEG exactly) */}
-                  <ExhibitionLabelCanvas
-                    artwork={activeArtwork}
-                    visible={showLabel && isArtworkVisible}
-                    scrimPeakAlpha={scrimPeakAlpha}
-                  />
-
-                  {/* Pure HTML Lockscreen Time Overlay (preview only, never exported) */}
-                  <LockScreenOverlay
-                    showTime={showTime && !disableHomeInteractions}
-                    showLabel={showLabel && isArtworkVisible}
-                    showMaxHint={showMaxHint && !disableHomeInteractions}
-                  />
-                </>
-              )
+                {/* Pure HTML Lockscreen Time Overlay (preview only, never exported) */}
+                <LockScreenOverlay
+                  showTime={showTime && !disableHomeInteractions && displayedArtwork !== null}
+                  showLabel={showLabel && displayedArtwork !== null}
+                  showMaxHint={showMaxHint && !disableHomeInteractions}
+                />
+              </>
             )}
           </div>
         </div>
@@ -840,7 +1242,7 @@ export default function App() {
           <button
             type="button"
             onClick={goNext}
-            disabled={isEndCard || disableHomeInteractions}
+            disabled={isEndCard || disableHomeInteractions || isTransitioning}
             aria-label="下一幅作品"
             className="group inline-flex h-14 w-9 items-center justify-center text-[#F2EBDD]/60 transition-all duration-200 hover:text-[#F2EBDD] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white/70 sm:h-16 sm:w-12"
           >
@@ -873,7 +1275,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleGenerateWallpaper}
-              disabled={!currentImgReady || disableHomeInteractions}
+              disabled={!canGenerate || disableHomeInteractions}
               className="hairline-capsule inline-flex min-h-[38px] items-center justify-center rounded-full px-8 py-2 text-[12px] font-normal tracking-[0.18em] active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white disabled:cursor-not-allowed disabled:opacity-35 whitespace-nowrap"
             >
               生成壁纸
@@ -881,6 +1283,24 @@ export default function App() {
           )}
         </div>
       </footer>
+
+      {/* Switch load-failure retry banner (retains previous artwork cleanly) */}
+      {failedSwitch && displayedArtwork !== null && !isExportOverlayOpen && (
+        <div
+          role="alert"
+          className="fixed bottom-20 left-1/2 z-[45] flex -translate-x-1/2 items-center gap-3 rounded-full border border-[#F2EBDD]/24 bg-[#141518]/92 px-4 py-1.5 text-[11px] tracking-[0.06em] text-[#F2EBDD]/88 whitespace-nowrap animate-gallery-in sm:bottom-22"
+        >
+          <span>《{failedSwitch.artwork.titleZh}》加载失败</span>
+          <button
+            type="button"
+            onClick={handleRetryFailed}
+            className="inline-flex items-center gap-1 border-b border-[#F2EBDD]/46 text-[#F2EBDD] transition-opacity hover:opacity-80"
+          >
+            <RefreshCw className="h-3 w-3" strokeWidth={1.5} aria-hidden="true" />
+            <span>重试</span>
+          </button>
+        </div>
+      )}
 
       {/* Calm retry toast on export failure */}
       {toastMessage && (

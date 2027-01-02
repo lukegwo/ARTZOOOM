@@ -1,18 +1,36 @@
+import { useEffect, useState } from 'react';
+
 interface ArtzooomLoaderProps {
-  hidden: boolean;
+  visible: boolean;
 }
 
-export function ArtzooomLoader({ hidden }: ArtzooomLoaderProps) {
+export function ArtzooomLoader({ visible }: ArtzooomLoaderProps) {
+  // Keep stroke animation active while fading out (200ms), then pause cleanly to save GPU cycles
+  const [animating, setAnimating] = useState(visible);
+
+  useEffect(() => {
+    if (visible) {
+      setAnimating(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAnimating(false);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
+
   return (
     <div
       id="loader"
-      hidden={hidden}
       role="status"
+      aria-hidden={!visible}
       aria-label="加载中"
-      className="artzooom-loader-overlay pointer-events-none absolute inset-0 z-20 flex items-center justify-center px-8"
+      className={`artzooom-loader-overlay pointer-events-none absolute inset-0 z-20 flex items-center justify-center px-8 transition-opacity duration-200 ease-out ${
+        visible ? 'opacity-100' : 'opacity-0'
+      }`}
     >
       <svg
-        className="artzooom-loader"
+        className={`artzooom-loader ${animating ? 'is-animating' : 'is-paused'}`}
         viewBox="0 0 450 200"
         role="img"
         aria-label="加载中"
